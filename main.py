@@ -18,6 +18,7 @@ import traceback  # noqa: E402
 
 from core.agent.agent import Agent  # noqa: E402
 from core.memory.run_lock import RunLock, lock_path  # noqa: E402
+from core.startup_backup import run_and_report  # noqa: E402
 
 
 def main() -> None:
@@ -27,6 +28,9 @@ def main() -> None:
     if not lock.acquire():
         print("⚠️ 已經有另一個 AOFOS 在執行（記憶檔被占用中），本次不啟動。")
         sys.exit(1)
+    # 啟動備份：拿到執行鎖之後、Agent 開記憶檔之前，備到的是上一場結束（含獨立背景判斷）後的狀態。
+    # 失敗只印警告、照常啟動（core/startup_backup.py）。
+    run_and_report(config.BACKUP_CONFIG, config.PROJECT_ROOT, config.MEMORY_CONFIG["db_path"])
     try:
         agent = Agent()
         agent.run()

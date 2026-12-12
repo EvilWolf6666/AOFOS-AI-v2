@@ -14,8 +14,8 @@ from pathlib import Path
 
 import config
 
-# 專案根只取 config.PROJECT_ROOT（config.py 開頭：不得自己推算）。後端紀錄放 logs/backend/。
-LOG_DIR = Path(config.PROJECT_ROOT) / "logs" / "backend"
+# 後端紀錄放 logs/backend/（路徑正本 config.LOG_PATHS）。
+LOG_DIR = Path(config.LOG_PATHS["backend"])
 
 
 def fail(msg: str) -> None:

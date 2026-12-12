@@ -14,7 +14,7 @@
 
 與手動流程刻意不同的地方
   · 不經 Agent：不開視窗監看、不跑主動發話，只有題目本身的輸入。
-  · 記憶用每題各自的暫存空庫（logs/runs/eval/<批次>/eval_<alias>_<時間>/<題號>/），🔴 正式記憶檔一個字不動。
+  · 記憶用每題各自的暫存空庫（results/eval/<批次>/eval_<alias>_<時間>/<題號>/），🔴 正式記憶檔一個字不動。
   · 每題子行程的 log 寫進該題資料夾（環境變數 AOFOS_LOG_DIR，core/logger.py），不混進日常 log。
   · 一個 ``` 區塊裡有兩行的題目（I1、I2）：視為同一則訊息，兩行直接接起來（換行是文件排版）。
 
@@ -321,13 +321,13 @@ def cmd_run(args) -> int:
         fail("AOFOS 正在執行（記憶檔被占用）。先關掉 AOFOS 再跑——兩邊會搶同一個推理槽。")
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    # 同一批測試的各組放在同一個資料夾：logs/runs/eval/<批次>/eval_<alias>_<時間>/
+    # 同一批測試的各組放在同一個資料夾：results/eval/<批次>/eval_<alias>_<時間>/（路徑正本 config.RESULT_DIRS）
     #   批次預設＝當天日期（雙擊 bat 不帶參數時，同一天跑的各組自動歸在一起）。
     batch = args.batch or datetime.now().strftime("%Y-%m-%d")
     if any(c in batch for c in '\\/:*?"<>|'):
         fail(f"--batch 不能含路徑字元：{batch}")
     tag = cfg["alias"] + ("_nopersona" if args.no_persona else "")
-    root = os.path.join(config.PROJECT_ROOT, "logs", "runs", "eval", batch, f"eval_{tag}_{stamp}")
+    root = os.path.join(config.PROJECT_ROOT, config.RESULT_DIRS["eval"], batch, f"eval_{tag}_{stamp}")
     os.makedirs(root, exist_ok=True)
     print(f"模型 {cfg['alias']}｜後端 {backend['build_info']}｜LoRA {backend['lora_adapters']}")
     print("人格 system：" + ("❗ 不送（--no-persona）" if args.no_persona else "照常送出"))
@@ -497,7 +497,7 @@ def main() -> int:
     r = sub.add_parser("run")
     r.add_argument("--questions", default=None, help="《題本》v2 的路徑（預設 evaluation/題本_v2.md）")
     r.add_argument("--group", default=None, help="記錄表的組別名稱（預設＝config 的 alias）")
-    r.add_argument("--batch", default=None, help="批次資料夾名稱（logs/runs/eval/ 底下；預設＝當天日期）")
+    r.add_argument("--batch", default=None, help="批次資料夾名稱（results/eval/ 底下；預設＝當天日期）")
     r.add_argument("--only", default=None, help="只跑指定題號，逗號分隔（驗證用，不產生記錄表區塊）")
     r.add_argument("--no-persona", action="store_true", help="不送人格 system（C22 補測）；組別與資料夾自動加 _nopersona")
     c = sub.add_parser("compare")
@@ -506,7 +506,19 @@ def main() -> int:
     m.add_argument("out", help="輸出的記錄表路徑（已存在就不覆寫）")
     m.add_argument("groups", nargs="+", help="各組的 記錄表.<組>.md")
     args = ap.parse_args()
-    return {"run": cmd_run, "compare": cmd_compare, "combine": cmd_combine}[args.cmd](args)
+    if args.cmd == "compare":   # 只印比對、不寫檔，沒有東西要備
+        return cmd_compare(args)
+    import config
+    from core.startup_backup import backup_items
+    if args.cmd == "run":
+        # 開跑前備一份 source（人格、題本）：這組分數用的是哪一版，日後查得到。失敗只警告。
+        backup_items(config.BACKUP_CONFIG, config.PROJECT_ROOT, [("source", None)], "自動施測開跑")
+    try:
+        return {"run": cmd_run, "combine": cmd_combine}[args.cmd](args)
+    finally:
+        # 跑完（含 fail() 中途結束）就備份施測結果，不等下次啟動 AOFOS。
+        # combine 的輸出只有放在 results/eval/ 底下才備得到；放 evaluation/ 的等下次啟動或下次開跑。
+        backup_items(config.BACKUP_CONFIG, config.PROJECT_ROOT, [("reports", "eval")], f"自動施測 {args.cmd} 結束")
 
 
 if __name__ == "__main__":

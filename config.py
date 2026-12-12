@@ -498,6 +498,57 @@ TIMING_CONFIG = {
 }
 
 
+# ─────────────────────────────────────────────────────────────
+# 紀錄與測試結果放哪（待辦 C24；唯一來源，各模組與工具都讀這裡，不自己組路徑）
+# ─────────────────────────────────────────────────────────────
+# 分兩個頂層資料夾（2026-12-09 邪狼裁定）：
+#   logs/    ＝ log（不備份）。daily：每日 log、timing／turns／params-*.jsonl；backend：後端啟動紀錄。
+#   results/ ＝ 測試結果（要備份，BACKUP_CONFIG 讀同一份）。
+# 🔴 results/ 必須在 .gitignore 裡（repo 是公開的；結果含對話與記憶副本）。
+# ⚠️ 2026-10-26 前的舊紀錄在 logs/archive_lmstudio/，不在本表、不動。
+LOG_PATHS = {
+    "daily": os.path.join(PROJECT_ROOT, "logs", "daily"),
+    "backend": os.path.join(PROJECT_ROOT, "logs", "backend"),
+}
+# 相對 PROJECT_ROOT（BACKUP_CONFIG 照相對路徑排備份資料夾）。
+RESULT_DIRS = {
+    "chat_probe": os.path.join("results", "chat_probe"),
+    "eval": os.path.join("results", "eval"),
+    "judge_examples": os.path.join("results", "judge_examples"),
+}
+
+
+# ─────────────────────────────────────────────────────────────
+# 啟動備份（core/startup_backup.py；main.py 每次啟動跑一次）
+# ─────────────────────────────────────────────────────────────
+# 2026-12-09 邪狼裁定：備份放專案外；只寫不讀；不自動刪（手動清，啟動時印總大小提醒）。
+#   記憶檔每次啟動存一份到 root/memory/；items 內的項目內容有變才另存新版（檔名.v日期_時間）。
+#   觸發點：main.py 啟動時備記憶檔與全部 items；chat_probe／eval_runner／judge_examples
+#   開跑時備 source、跑完備自己的 reports 那一項（測試當下用的人格與規則版本會留下來）。
+#   失敗只印警告、照常啟動。還原步驟見〈現況-程式結構〉。
+# ⚠️ root 不存在時不會自動建（路徑打錯會被當成成功），只印警告。
+# ⚠️ 備份內容含人格提示詞、世界觀與記憶：不要把 root 改到會同步雲端或在 git 裡的資料夾。
+# items 的路徑相對於 PROJECT_ROOT；資料夾整個複製（略過 __pycache__、*-shm）。
+BACKUP_CONFIG = {
+    "enabled": True,
+    "root": r"C:\Users\EvilWolf\Desktop\AI-project\AoFos_MYBU",
+    "items": {
+        # reports 用名字當鍵：各工具跑完只備自己那一項（core/startup_backup.backup_items）。
+        "reports": dict(RESULT_DIRS),   # 路徑的正本在 RESULT_DIRS
+        "source": [
+            "prompts",
+            "worldview",
+            "evaluation",
+        ],
+        # 舊備份：複製過去，原檔不動。
+        os.path.join("memory", "舊備份"): [
+            os.path.join("archive", "記憶模塊", "memory_20261011.db"),
+            os.path.join("data", "backups"),
+        ],
+    },
+}
+
+
 # 對話視窗與 log 視窗的分工。log 視窗＝start/log.bat，即時顯示 logs/daily/ 當天的檔，啟動.bat 會一起開。
 #   對話視窗：你打的字、她說的話、指令回覆、語音狀態（聆聽中／辨識結果），以及「你的操作沒成功」的一行提示。
 #   log 視窗：其餘全部——載入細節、計時、背景判斷、警告與錯誤的原因。

@@ -24,10 +24,11 @@ from datetime import datetime
 import config
 
 
-def backup(src: str, tag: str = "") -> str:
+def backup(src: str, tag: str = "", dst_dir: str | None = None) -> str:
+    """dst_dir 不給＝記憶檔旁的 backups/（手動備份）；core/startup_backup.py 給專案外的備份資料夾。"""
     if not os.path.isfile(src):
         raise FileNotFoundError(src)
-    d = os.path.join(os.path.dirname(os.path.abspath(src)), "backups")
+    d = dst_dir or os.path.join(os.path.dirname(os.path.abspath(src)), "backups")
     os.makedirs(d, exist_ok=True)
     stem = os.path.splitext(os.path.basename(src))[0]
     safe = "".join(c for c in tag if c not in '\\/:*?"<>|').strip()

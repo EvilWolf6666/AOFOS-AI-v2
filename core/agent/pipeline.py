@@ -22,6 +22,7 @@ from config import EVENT_CONFIG, PERSONA_CONFIG
 from core.agent.events import Event
 from core import console
 from core.logger import setup_logger
+from core.turn_log import TurnLog
 
 logger = setup_logger("Pipeline")
 
@@ -81,6 +82,9 @@ class Pipeline:
         self.llm = llm
         self.persona = persona
         self.memory = memory
+        # 每輪的紀錄（輪號、參數快照、對話全文；core/turn_log.py）。只算對話輪與環境事件輪，指令不算。
+        self.turns = TurnLog(persona, llm)
+        self._obs_reply: Optional[str] = None
 
         # 指令的唯一來源。key 一律小寫、以空白分段，比對前經 _key() 正規化。
         # 值為 (handler, takes_arg)；takes_arg=True 者允許在指令後接參數。
@@ -263,20 +267,26 @@ class Pipeline:
         ⭐ 附帶好處：**記憶的欄位集是它自己的規格，不該隨 Event 新增欄位而漂移。**
         """
         user_input = event.payload
-        # 準 v4：背景判斷先讓出推論槽（推理後端單槽，背景請求在跑會讓本輪排隊）。
-        # 恢復在 finalize_turn（輸出之後）。
-        self.memory.bg_pause()
-        # 記憶區塊可能併進本輪 user 訊息（config 的 block_position）；寫回記憶仍用原始輸入
-        context, user_content = self.memory.build_turn(user_input)
-        messages = self.persona.build_messages(context, user_content)
-        reply, printed = self._chat_streamed(messages)
+        self.turns.begin()
+        reply = None
+        try:
+            # 準 v4：背景判斷先讓出推論槽（推理後端單槽，背景請求在跑會讓本輪排隊）。
+            # 恢復在 finalize_turn（輸出之後）。
+            self.memory.bg_pause()
+            # 記憶區塊可能併進本輪 user 訊息（config 的 block_position）；寫回記憶仍用原始輸入
+            context, user_content = self.memory.build_turn(user_input)
+            messages = self.persona.build_messages(context, user_content)
+            reply, printed = self._chat_streamed(messages)
 
-        if reply:
-            self.memory.add_turn(
-                user_input, reply, source=event.source, kind=event.kind
-            )
+            if reply:
+                self.memory.add_turn(
+                    user_input, reply, source=event.source, kind=event.kind
+                )
 
-        return TurnResult(reply=reply, printed=printed)
+            return TurnResult(reply=reply, printed=printed)
+        finally:
+            # 例外也要收：不然輪號會一直掛在主執行緒上，之後的 log 全被標成這一輪
+            self.turns.end(kind=event.kind, source=event.source, user=user_input, reply=reply)
 
     # ── 輪次收尾 ──────────────────────────────────────────────────
 
@@ -328,6 +338,17 @@ class Pipeline:
         """
         description = event.payload
         placeholder = EVENT_CONFIG["user_placeholder"]
+        self.turns.begin()
+        self._obs_reply = None
+        try:
+            return self._observation(event, description, placeholder)
+        finally:
+            self.turns.end(kind=event.kind, source=event.source, user=placeholder,
+                           reply=self._obs_reply, situation=description)
+
+    def _observation(self, event: Event, description: str, placeholder: str) -> TurnResult:
+        """handle_observation 的本體（拆出來只為了讓輪次紀錄能用 try/finally 包住整段）。
+        回覆另外放在 self._obs_reply：例外時 handle_observation 的 finally 仍拿得到已生成的部分（沒有就是 None）。"""
         self.memory.bg_pause()   # 同 handle_turn
         if EVENT_CONFIG["observation_delivery"] == "in_user":
             # 情境就是這一輪 user 訊息的內容；檢索仍看空 placeholder（不檢索）
@@ -342,6 +363,7 @@ class Pipeline:
         messages = self.persona.build_messages(context, user_content)
 
         reply, printed = self._chat_streamed(messages)
+        self._obs_reply = reply
 
         if reply:
             self.memory.add_turn(

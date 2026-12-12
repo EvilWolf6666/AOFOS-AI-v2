@@ -4,21 +4,71 @@
 import json
 import logging
 import os
+import re
 import sys
+import threading
 import time
 from contextlib import contextmanager
 from datetime import datetime
 
 import colorlog
 
-from config import PROJECT_ROOT, TIMING_CONFIG
+from config import LOG_PATHS, TIMING_CONFIG
 
-# 日常紀錄（每日 log、timing-*.jsonl）的位置。專案根只取 config.PROJECT_ROOT（config.py 開頭：不得自己推算）。
-# 紀錄結構：logs/daily（本檔）、logs/backend（start_llama_server）、logs/runs/<工具>（各工具每次執行）、logs/archive_lmstudio（舊紀錄）。
+# 日常紀錄的位置：路徑正本是 config.LOG_PATHS（紀錄與測試結果怎麼分，見 config.py 該段）。
 # AOFOS_LOG_DIR：子行程用的覆寫——tools/eval_runner 每題開的行程設成該題資料夾，施測流量不混進日常 log。
 # 同一個行程裡要改寫到別處（工具確定了自己的執行資料夾之後）用 redirect_log_dir()。
-LOG_DIR = os.environ.get("AOFOS_LOG_DIR") or os.path.join(PROJECT_ROOT, "logs", "daily")
+LOG_DIR = os.environ.get("AOFOS_LOG_DIR") or LOG_PATHS["daily"]
 LOG_LEVEL = logging.DEBUG
+
+# ── 場次與輪號（待辦 C24）──────────────────────────────────────
+# 一個行程＝一場。場次編號＝程式名-啟動時分秒（例 main-224540、selftest-190735）：每行 log、
+# timing／turns／params 紀錄都帶它，同一天開好幾場、或自測和日常混在同一個檔時，靠它篩出某一場。
+# 日期不放進編號：每行開頭本來就有完整日期時間。
+# START_DAY：檔名用的日期一律取啟動那天——跑過午夜的那一場整場留在同一組檔（start/log.bat 靠這個跟住）。
+_START = datetime.now()
+START_DAY = _START.strftime("%Y-%m-%d")
+
+
+def _prog_name() -> str:
+    """程式名：main、chat_probe、memory.selftest、agent.selftest…（專案內的檔用相對路徑、去掉 core.／tools.）。"""
+    from config import PROJECT_ROOT
+    p = os.path.abspath(sys.argv[0]) if sys.argv and sys.argv[0] not in ("", "-c") else ""
+    if not p:
+        return "python"
+    rel = os.path.relpath(p, PROJECT_ROOT)
+    if rel.startswith(".."):
+        rel = os.path.basename(p)
+    name = os.path.splitext(rel)[0].replace(os.sep, ".").replace("/", ".")
+    for pre in ("core.", "tools."):
+        if name.startswith(pre):
+            name = name[len(pre):]
+    return re.sub(r"[^0-9A-Za-z_.]+", "_", name) or "python"
+
+
+_PROG = _prog_name()
+SESSION = f"{_PROG}-{_START:%H%M%S}"
+
+# 輪號只屬於開輪的那條執行緒：背景判斷等其他執行緒同一時間寫的 log 不會被誤標成這一輪。
+_TURN = {"thread": None, "n": None}
+
+
+def set_turn(n: int | None) -> None:
+    """本執行緒從現在起的 log 與計時都標第 n 輪；None＝不在輪次中。由 core/turn_log.py 呼叫。"""
+    _TURN["thread"] = threading.get_ident() if n is not None else None
+    _TURN["n"] = n
+
+
+def current_turn() -> int | None:
+    return _TURN["n"] if _TURN["thread"] == threading.get_ident() else None
+
+
+def _tag(record: logging.LogRecord) -> bool:
+    """每筆 log 補上場次與輪號（給 formatter 用）。永遠回 True（只加欄位、不擋）。"""
+    n = current_turn()
+    record.session = SESSION
+    record.turn = f"t{n}" if n is not None else "-"
+    return True
 
 # 所有計時輸出共用同一個 logger，方便單獨調整等級或關閉
 _timing_logger = None
@@ -73,8 +123,22 @@ class _SharedFileHandler(logging.FileHandler):
     """所有 logger 共用的這一個檔案 handler（每日一份純文字檔，全部等級）。
 
     共用一個而不是每個 logger 各開一個：同一個檔只開一次，而且 redirect_log_dir() 改一處就全部改接。
-    檔名取第一次寫入時的日期、之後不換檔：跑過午夜的那一場整場在同一個檔（start/log.bat 靠這個跟住）。
+    檔名取啟動那天的日期、之後不換檔：跑過午夜的那一場整場在同一個檔（start/log.bat 靠這個跟住）。
+    每個檔第一次真的寫入前，先寫一行「場次開始」：同一個檔裡有好幾場時，從這行分得出每場從哪開始；
+    主程式結尾另有「收尾完成」（core/agent/agent.py），只有開始沒有收尾的那一場就是當掉。
     """
+
+    _started: set[str] = set()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if self.baseFilename not in self._started:
+            self._started.add(self.baseFilename)
+            head = logging.LogRecord("Session", logging.INFO, __file__, 0,
+                                     f"場次開始 {SESSION}（pid {os.getpid()}：{' '.join(sys.argv)}）", None, None)
+            _tag(head)
+            head.turn = "-"
+            super().emit(head)
+        super().emit(record)
 
     def retarget(self, path: str) -> None:
         self.acquire()
@@ -96,12 +160,13 @@ def _file_handler() -> _SharedFileHandler:
     if _FILE_HANDLER is None:
         os.makedirs(LOG_DIR, exist_ok=True)
         _FILE_HANDLER = _SharedFileHandler(
-            os.path.join(LOG_DIR, datetime.now().strftime("%Y-%m-%d") + ".log"),
-            encoding="utf-8", delay=True)
+            os.path.join(LOG_DIR, START_DAY + ".log"), encoding="utf-8", delay=True)
         _FILE_HANDLER.setLevel(logging.DEBUG)
+        _FILE_HANDLER.addFilter(_tag)
+        # 每行：完整日期時間＋[場次 輪號]。只有時分秒時，跨過午夜的那一場看起來像時間倒流（261121-程式審查-01）。
         _FILE_HANDLER.setFormatter(logging.Formatter(
-            "%(asctime)s [%(levelname)s] %(name)s — %(message)s",
-            datefmt="%H:%M:%S"
+            "%(asctime)s [%(session)s %(turn)s] [%(levelname)s] %(name)s — %(message)s",
+            datefmt="%Y-%m-%d %H:%M:%S"
         ))
     return _FILE_HANDLER
 
@@ -116,7 +181,7 @@ def redirect_log_dir(path: str) -> str:
     global LOG_DIR
     LOG_DIR = path
     os.makedirs(path, exist_ok=True)
-    dst = os.path.join(path, datetime.now().strftime("%Y-%m-%d") + ".log")
+    dst = os.path.join(path, START_DAY + ".log")
     _file_handler().retarget(dst)
     return dst
 
@@ -171,10 +236,7 @@ def _write_timing_jsonl(record: dict) -> None:
     """把單筆計時寫進 LOG_DIR/timing-YYYY-MM-DD.jsonl。失敗不得影響主流程。"""
     try:
         os.makedirs(LOG_DIR, exist_ok=True)
-        path = os.path.join(
-            LOG_DIR,
-            "timing-" + datetime.now().strftime("%Y-%m-%d") + ".jsonl"
-        )
+        path = os.path.join(LOG_DIR, f"timing-{START_DAY}.jsonl")
         with open(path, "a", encoding="utf-8") as f:
             f.write(json.dumps(record, ensure_ascii=False) + "\n")
     except Exception:
@@ -215,6 +277,8 @@ def timed(stage: str, **extra):
         if TIMING_CONFIG.get("jsonl", False):
             record = {
                 "ts": datetime.now().isoformat(timespec="seconds"),
+                "session": SESSION,
+                "turn": current_turn(),   # 不在輪次中（啟動、背景判斷等）＝null
                 "stage": stage,
                 "ms": round(elapsed_ms, 1),
                 "ok": ok,

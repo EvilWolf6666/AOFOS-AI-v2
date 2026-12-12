@@ -12,6 +12,7 @@ venv_old/
 # 資料檔（個人記憶不上傳）
 data/
 logs/
+results/
 archive/
 worldview/
 prompts/

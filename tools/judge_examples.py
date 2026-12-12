@@ -4,7 +4,7 @@
 
 用法：python -m tools.judge_examples            （只跑下方 HELD_OUT：不在提示詞裡的句子）
       python -m tools.judge_examples --all      （另外把 prompts/memory_judge.txt【例子】也跑一遍）
-（推理後端照平常開著（start\\啟動推理後端.bat）。不碰記憶檔；原始回應整份落檔 logs/runs/judge_examples/judge_examples_*.json。）
+（推理後端照平常開著（start\\啟動推理後端.bat）。不碰記憶檔；原始回應整份落檔 results/judge_examples/judge_examples_*.json。）
 
 ⭐ 分兩組是為了不「拿考古題考」（句子全在提示詞裡時分數偏樂觀）：
    HELD_OUT 刻意不放進提示詞；提示詞的例子只用 --all 順便看。
@@ -20,7 +20,7 @@ import os
 import sys
 import time
 
-from config import MEMORY_CONFIG, PROJECT_ROOT
+from config import MEMORY_CONFIG, PROJECT_ROOT, RESULT_DIRS
 from core.llm_client import BackgroundLLM
 from core.memory.judge import build_messages, decide, load_prompt, norm_topic, p_build, split_answer
 
@@ -72,8 +72,8 @@ def main(argv: list[str]) -> int:
             print(f"      模型：{ln}{mark}")
         rows.append({"group": group, "dialog": dialog, "want": want_lines, "said": said, "p_build": p,
                      "decided": got, "ok": hit, "seconds": round(dt, 2), "raw": out, "logprobs": lps})
-    # 用 config.PROJECT_ROOT：相對路徑從別的資料夾執行會悄悄寫到別處。
-    out_dir = os.path.join(PROJECT_ROOT, "logs", "runs", "judge_examples")
+    # 用 config.PROJECT_ROOT：相對路徑從別的資料夾執行會悄悄寫到別處。路徑正本 config.RESULT_DIRS。
+    out_dir = os.path.join(PROJECT_ROOT, RESULT_DIRS["judge_examples"])
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, time.strftime("judge_examples_%Y%m%d_%H%M%S.json"))
     with open(path, "w", encoding="utf-8") as f:
@@ -85,6 +85,17 @@ def main(argv: list[str]) -> int:
     return 1 if wrong else 0
 
 
+def _main_with_backup(argv: list[str]) -> int:
+    import config
+    from core.startup_backup import backup_items
+    # 開跑前備 source（判斷規則檔）、跑完備結果；失敗只警告（core/startup_backup.py）。
+    backup_items(config.BACKUP_CONFIG, PROJECT_ROOT, [("source", None)], "判斷例句開跑")
+    try:
+        return main(argv)
+    finally:
+        backup_items(config.BACKUP_CONFIG, PROJECT_ROOT, [("reports", "judge_examples")], "判斷例句結束")
+
+
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1:]))
+    raise SystemExit(_main_with_backup(sys.argv[1:]))
 

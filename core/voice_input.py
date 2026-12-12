@@ -146,7 +146,9 @@ class VoiceInput:
                 beam_size=5,
             )
             text = "".join(seg.text for seg in segments).strip()
-        logger.info(f"辨識了 {audio_s:.1f} 秒的音訊（{self.model_size}）")
+        # 辨識文字也進 log：對話視窗會被捲走，事後要對「收到幾秒音訊 → 辨識成什麼 → 她回什麼」只能靠 log。
+        # 空字串也照印（repr 顯示成 ''）：分得出「沒聽到」與「聽到但辨識不出字」。
+        logger.info(f"辨識了 {audio_s:.1f} 秒的音訊（{self.model_size}）：{text!r}")
         console.emit(f"📝 辨識結果：{text}")
         return text
 
