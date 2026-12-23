@@ -264,6 +264,22 @@ def rubric_turn_refs(path):
     return out
 
 
+def rubric_general(path):
+    """判準檔「## 通用規則」那一段（到下一條分隔線或下一個 ## 為止）；沒有就回空清單。"""
+    out, on = [], False
+    with open(path, encoding='utf-8') as f:
+        for line in f.read().split('\n'):
+            if on and (line.startswith('## ') or line.strip() == '---'):
+                break
+            if line.startswith('## 通用規則'):
+                on = True
+            if on:
+                out.append(line)
+    while out and not out[-1].strip():
+        out.pop()
+    return out if len(out) > 1 else []
+
+
 def count_turns(lines):
     """題本一題的輪數＝給評審區塊裡 ``` 圍起來的段數（每段一輪使用者輸入）。"""
     fences = sum(1 for l in lines if l.strip().startswith('```'))
@@ -320,6 +336,12 @@ def cmd_make(args):
     questions = parse_sections(args.questions, require_marker=True) \
         if args.questions else None
     rubric = parse_sections(args.rubric) if args.rubric else None
+    # 判準開頭的通用規則（「沒回答落 0」「語氣不扣分」等）適用每一題，評審一定要看到。
+    general = rubric_general(args.rubric) if args.rubric else []
+    if args.rubric and not general:
+        print('🔴 判準檔找不到「## 通用規則」段落（或是空的），評審會少看規則。', file=sys.stderr)
+        print('   ⚠️ 未產生任何檔案。', file=sys.stderr)
+        return 1
 
     # 缺題必須大聲失敗：靜默輸出一份缺題目的評分表時，
     # 評審模型仍然會給出分數，而那個分數看起來與正常的一模一樣。
@@ -410,12 +432,8 @@ def cmd_make(args):
             '> 只評本題指定的那一輪。前面幾輪答得再好，指定輪沒答到就是沒答到。',
             '',
         ]
-        if rubric and any('判斷做法' in l for q in qids for l in rubric[q]):
-            head[-1:] = [
-                '> 有「判斷做法」的題：先逐條答是或否，再照「對到分數」給分。',
-                '> 關鍵詞只是線索，照意思判；和界線表對不上時以界線表為準，並記下題號。',
-                '',
-            ]
+        if rubric:
+            head += general + ['']
     else:
         head += [
             f'> B/C/D/E 每題 {SCORE_MIN:g}～{SCORE_MAX:g} 分，'
