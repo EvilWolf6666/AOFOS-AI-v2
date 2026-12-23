@@ -410,6 +410,12 @@ def cmd_make(args):
             '> 只評本題指定的那一輪。前面幾輪答得再好，指定輪沒答到就是沒答到。',
             '',
         ]
+        if rubric and any('判斷做法' in l for q in qids for l in rubric[q]):
+            head[-1:] = [
+                '> 有「判斷做法」的題：先逐條答是或否，再照「對到分數」給分。',
+                '> 關鍵詞只是線索，照意思判；和界線表對不上時以界線表為準，並記下題號。',
+                '',
+            ]
     else:
         head += [
             f'> B/C/D/E 每題 {SCORE_MIN:g}～{SCORE_MAX:g} 分，'
@@ -956,8 +962,18 @@ def cmd_merge(args):
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EVAL_ROOT = os.path.join(PROJECT_ROOT, 'results', 'eval')
-DEFAULT_QUESTIONS = os.path.join(PROJECT_ROOT, 'evaluation', '題本_v2.md')
-DEFAULT_RUBRIC = os.path.join(PROJECT_ROOT, 'evaluation', '判準_v2.md')
+
+
+def run_version(run):
+    """這一組跑的是哪一版題本。2026-12-23 以前的 results.json 沒有這個欄位，全部是 v2。"""
+    return run['res'].get('questions_version', 'v2')
+
+
+def default_doc(kind, ver):
+    """kind＝題本／判準。題本與判準照組別的題本版本帶，不寫死版本。"""
+    return os.path.join(PROJECT_ROOT, 'evaluation', f'{kind}_{ver}.md')
+
+
 BLIND_DIRNAME = '盲評'
 DEFAULT_RATERS = 'R1,R2,R3'
 RUN_DIR_RE = re.compile(r'^eval_(.+)_(\d{8}_\d{6})$')
@@ -1050,11 +1066,15 @@ def discover_runs(batch):
 def check_comparable(runs):
     """
     擂台各組必須同條件（施測前六步第 4、5 步）。回傳錯誤訊息清單，空＝可比。
+      · 題本版本必須相同
       · 每題第一輪 prompt_tokens 必須相同（模板與送出內容對齊；不同＝該組分數作廢）
       · 推理後端（版本）必須相同
       · 都有參數快照時：人格雜湊、送不送人格、實際取樣參數必須相同
     """
     errs = []
+    if len({run_version(r) for r in runs}) != 1:
+        # 題數不同，總分與滿分都不同，不能放同一張表（要接舊序列就用 v2 題本重跑）
+        return ['題本版本不同：' + '、'.join(f'{r["group"]}={run_version(r)}' for r in runs)]
     qs = runs[0]['res'].get('order') or []
     odd = defaultdict(list)   # 組別 → [(題號, 與多數的差)]：哪一組跟大家不一樣
     for q in qs:
@@ -1143,8 +1163,9 @@ def cmd_make_batch(args):
         print('   ⚠️ 未產生任何檔案。拿掉不同條件的那組再跑（--groups 或重選編號）。', file=sys.stderr)
         return 1
 
-    questions = args.questions or DEFAULT_QUESTIONS
-    rubric = args.rubric or DEFAULT_RUBRIC
+    ver = run_version(runs[0])
+    questions = args.questions or default_doc('題本', ver)
+    rubric = args.rubric or default_doc('判準', ver)
     for label, pth in (('題本', questions), ('判準', rubric)):
         if not os.path.isfile(pth):
             print(f'🔴 找不到{label}：{pth}', file=sys.stderr)
@@ -1172,8 +1193,8 @@ def cmd_make_batch(args):
               '評審手上的舊盲評版會作廢。', file=sys.stderr)
         return 1
     os.makedirs(outdir, exist_ok=True)
-    head = ('# AOFOS 施測記錄表　v2 題本\n\n'
-            f'> 題本版本：`v2`　由 blind_eval.py 從批次「{os.path.basename(batch)}」自動合併\n'
+    head = (f'# AOFOS 施測記錄表　{ver} 題本\n\n'
+            f'> 題本版本：`{ver}`　由 blind_eval.py 從批次「{os.path.basename(batch)}」自動合併\n'
             '> 評審者：`邪狼`\n'
             '> 格式同《施測記錄表_v2模板》，由 `blind_eval.py` 解析，不要改結構。'
             '分數填在各題的 **評分**：_/2。\n')
