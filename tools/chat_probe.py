@@ -58,10 +58,10 @@ import sqlite3
 import statistics
 import sys
 import time
-import urllib.request
 from datetime import datetime
 
 import config
+from core.backend_state import get_json
 
 # 探測結果放 results/chat_probe/（路徑正本 config.RESULT_DIRS；紀錄與結果怎麼分見 config.py 該段）。
 PROBE_RUNS_DIR = os.path.join(config.PROJECT_ROOT, config.RESULT_DIRS["chat_probe"])
@@ -320,8 +320,7 @@ def check_backend(timeout: float = 5.0) -> str | None:
     只問 /v1/models：它回得來代表後端在聽、模型已載入；模型對不對由 LLMClient 啟動時的查驗負責。"""
     url = config.LLM_CONFIG["base_url"].rstrip("/") + "/models"
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
+        body = get_json(url, timeout)
     except Exception as e:  # noqa: BLE001
         return f"{url} 連不上（{type(e).__name__}: {e}）"
     if not (body.get("data") or body.get("models")):

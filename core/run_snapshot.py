@@ -43,6 +43,10 @@ def snapshot(persona, llm) -> dict:
             "frequency_penalty": llm.frequency_penalty,
             "presence_penalty": llm.presence_penalty,
             "extra_body": dict(llm.extra_body),
+            # ⚠️ stream 記的是設定值（LLM_CONFIG），不是這次實際有沒有串流：測試模式下
+            #    LLMClient._should_stream() 會強制關串流，這裡仍是 True（261213-接手收尾-13）。
+            #    刻意不改成實際值：快照雜湊會跟著變，新舊施測就比不起來（eval_runner compare
+            #    以雜湊核對參數一致）。要改，等下一次整組重建基線時一起改。
             "stream": llm.stream,
         },
         "memory": {k: config.MEMORY_CONFIG.get(k) for k in _MEM_KEYS},

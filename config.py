@@ -1,5 +1,23 @@
 # config.py
 # 統一設定檔 — 換模型 / 換 API / 調參數只改這裡
+# 誰讀：全部模組與 tools/ 的腳本（設定的唯一入口，第八條原則）。行為參數放這裡；位置類常數刻意留在原模組。
+# 段落（依檔內順序）：
+#   PROJECT_ROOT                       專案根目錄，所有路徑由它組
+#   LLAMA_SERVER                       推理後端啟動參數（tools/start_llama_server.py 帶入）、模型檔、LoRA、日常 alias
+#   LLM_CONFIG                         每次請求送出的推理參數、逾時、各用途的 max_tokens
+#   MAX_WORKING_MEMORY／WM_DROP_ROUNDS  場內對話歷史保留幾輪、超過時一次丟幾輪
+#   MEMORY_CONFIG                      記憶（準 v4）：DB 路徑、主題建立開關 v4_enabled、配額、背景判斷
+#   TEXT_CONFIG                        簡轉繁開關（目前關）
+#   VOICE_CONFIG                       語音輸入：Whisper 模型、VAD、RMS 閘門、靜音秒數
+#   EVENT_CONFIG／ARBITRATION_CONFIG    事件驅動：observation 輪的送法、仲裁冷卻
+#   WINDOW_WATCHER_CONFIG              前景視窗監看（目前停用）
+#   TEST_MODE／TEST_CONFIG              測試模式：施測用的貪婪解碼、關串流
+#   TIMING_CONFIG                      延遲打點
+#   LOG_PATHS／RESULT_DIRS              log 與測試結果放哪
+#   BACKUP_CONFIG                      啟動備份（專案外 AoFos_MYBU）
+#   LOG_CONFIG                         對話視窗與 log 視窗的分工
+#   DIAGNOSTICS                        暫時性診斷開關（core/short_time_test.py）
+#   PERSONA_CONFIG                     名字與語言（回覆前綴「奧狐：」用）
 
 # ── 環境變數：必須在任何 huggingface 相關 import 之前生效 ──
 import os
@@ -32,8 +50,8 @@ PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 
 LLAMA_SERVER = {
     # 必須與執行檔一致，啟動腳本會跑 --version 比對，不符即停。
-    "build": "b11541",
-    "exe": r"C:\Users\EvilWolf\Desktop\AI-project\AOFOS-AI\llama.cpp\llama-server.exe",
+    "build": "b13435",
+    "exe": r"C:\Users\EvilWolf\Desktop\AI-project\AOFOS-AI\llama.cpp-b13435\llama-server.exe",
     # 底模。v5／v6 是 LoRA 差值檔，要搭配 optional_args 的 --lora 才是該版。
     #   換回 v3 合併版：model 改下一行、alias "aofos_v3_plain"、--lora None。
     #   v3：r"C:\Users\EvilWolf\.lmstudio\models\EvilWolf1956\Aofos_v3_Q4_K_M\Aofos_v3_Q4_K_M.gguf"
@@ -541,8 +559,9 @@ BACKUP_CONFIG = {
             "evaluation",
         ],
         # 舊備份：複製過去，原檔不動。
+        # 2026-12-18 拿掉 archive/記憶模塊/memory_20261011.db：archive/ 已移出專案（淘汰品），
+        #   AoFos_MYBU/memory/舊備份/ 裡已有先前備好的副本。
         os.path.join("memory", "舊備份"): [
-            os.path.join("archive", "記憶模塊", "memory_20261011.db"),
             os.path.join("data", "backups"),
         ],
     },

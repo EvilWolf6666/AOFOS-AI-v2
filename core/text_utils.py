@@ -1,4 +1,6 @@
 # core/text_utils.py
+# 輸出文字的後處理。對外：fix_traditional(text) 簡轉繁（opencc s2tw）。
+# 由 core/llm_client.py 對每段回覆呼叫；開關是 config.TEXT_CONFIG["opencc_enabled"]（目前關，關閉時原樣回傳）。
 
 import opencc
 

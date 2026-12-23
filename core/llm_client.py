@@ -1,5 +1,13 @@
 # core/llm_client.py
 # 透過 OpenAI 相容 API 連接本機推理後端
+# 對外三個類別：
+#   LLMClient            對話用。chat() 送一輪 messages、回傳回覆，這次呼叫的 token、首字延遲、錯誤記在 last_call；
+#                        set_test_mode() 切施測參數（TEST_CONFIG）。啟動時呼叫 core/backend_check.verify_llamaserver() 查後端。
+#                        用的人：Agent、tools/eval_runner、tools/chat_probe。
+#   BackgroundLLM        記憶背景工作專用、隨時可取消的呼叫（call；call_lp 另取 logprobs）。不經 OpenAI SDK，理由見類別說明。
+#                        用的人：記憶 manager、tools/judge_worker、tools/judge_examples。
+#   BackgroundCancelled  背景呼叫被取消時丟的例外。
+# 對話回覆經 core/text_utils.fix_traditional()（簡轉繁，目前關閉）。
 
 import http.client
 import json
@@ -98,6 +106,7 @@ class LLMClient:
             expected_ctx=LLAMA_SERVER.get("ctx"),
             expected_slots=LLAMA_SERVER.get("parallel"),
             expected_model_path=LLAMA_SERVER.get("model"),
+            expected_lora=(LLAMA_SERVER.get("optional_args") or {}).get("--lora"),
         )
         self._warned_no_timings = False
 

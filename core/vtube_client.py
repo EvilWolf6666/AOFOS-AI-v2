@@ -1,6 +1,9 @@
 # core/vtube_client.py
 # VTube Studio 串接 — 控制嘴型、表情
 # 內部用 asyncio，對外提供同步介面（run_until_complete 包裝）
+# 對外：VTubeClient().connect()／set_mouth(0～1)／play_expression(名稱)／disconnect()。
+# Agent 啟動時嘗試連線，連不上只印 WARNING、照常啟動（〈現況-語音〉）。
+# ⚠️ 目前只有 connect／disconnect 有人呼叫；set_mouth、play_expression 還沒接（等 TTS 與情緒標籤，待辦 P5）。
 
 from __future__ import annotations
 from typing import Optional

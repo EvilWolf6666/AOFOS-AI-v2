@@ -39,6 +39,11 @@ def backup(src: str, tag: str = "", dst_dir: str | None = None) -> str:
     b = sqlite3.connect(dst)
     try:
         s.backup(b)
+        # 備份會連 WAL 模式一起複製過去；WAL 模式的檔之後一被打開（含唯讀），旁邊就多出 -shm／-wal，
+        # 唯讀連線還刪不掉它們（2026-12-12 在 AoFos_MYBU 實際發生）。備份不會再被寫，改回一般模式。
+        mode = b.execute("PRAGMA journal_mode=DELETE").fetchone()[0]
+        if mode.lower() != "delete":
+            raise RuntimeError(f"備份檔改不回一般模式（journal_mode={mode}）：{dst}")
         n_src = s.execute("SELECT COUNT(*) FROM transcript").fetchone()[0]
         n_dst = b.execute("SELECT COUNT(*) FROM transcript").fetchone()[0]
     finally:

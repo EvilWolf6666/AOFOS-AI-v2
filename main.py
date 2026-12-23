@@ -1,4 +1,6 @@
 # main.py
+# 由 start/啟動.bat 執行（uv run --locked python main.py）。依序：拿執行鎖（同時只能開一個 AOFOS）→
+# 啟動備份（core/startup_backup.py）→ 建 Agent 並跑主迴圈（core/agent/agent.py）→ 結束時放鎖。
 """啟動入口。中央控制/流程控制已移交 core/agent/，這裡只建立 Agent 並驅動主迴圈。"""
 
 from __future__ import annotations

@@ -27,10 +27,12 @@ prompt_tokens 比對
   python -m tools.eval_runner run --batch 擂台第二輪       同一批測試放同一個資料夾（預設＝當天日期）
   python -m tools.eval_runner run --group 甲 --only D1,B1  只跑指定題（驗證用）；兩個參數都可另給
   python -m tools.eval_runner run --no-persona            不送人格 system（待辦 C22 補測；組別與資料夾自動加 _nopersona）
+  python -m tools.eval_runner run --no-cache              每輪請求帶 cache_prompt=false：後端不沿用提示詞快取、每輪整段重算
+                                                          （量快取狀態造成的雜訊，261213-接手收尾-14；組別與資料夾自動加 _nocache）
   start\\自動施測_無人格.bat                                同上一行（雙擊用）
   start\\自動施測.bat                                       同第一行（雙擊用）
   python -m tools.eval_runner compare <results.json> <results.json> ...                       比對第一輪 prompt_tokens
-  python -m tools.eval_runner combine <輸出記錄表.md> <組別.md> <組別.md> ...                  把各組區塊併成一份記錄表
+  多組合併成一份記錄表、產盲評版：改用 start\\盲評_產生.bat（evaluation/blind_eval.py make；原 combine 子命令 2026-12-19 移除）
 
 離開碼：0 正常／1 條件不符或有題目失敗／2 找不到檔案
 """
@@ -42,9 +44,9 @@ import os
 import re
 import subprocess
 import sys
-import urllib.request
 from datetime import datetime
 
+from core.backend_state import config_mismatches, fetch_state, same_path
 from core.run_snapshot import digest
 
 # 記錄表的題目順序（同《施測記錄表_v2模板》：計分 14 題在前、驗證 6 題在後）
@@ -110,37 +112,16 @@ def parse_questions(path: str) -> dict[str, list[str]]:
 
 # ── 後端狀態核對 ─────────────────────────────────────────────────────
 
-def _get(url: str):
-    with urllib.request.urlopen(url, timeout=10) as r:
-        return json.loads(r.read().decode("utf-8"))
-
-
-def _same_path(a: str | None, b: str | None) -> bool:
-    if not a or not b:
-        return False
-    return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
-
-
 def check_backend(cfg: dict) -> dict:
+    """後端掛的模型檔、alias、LoRA 與 config 不符就不跑（比對規則在 core/backend_state.py）。"""
     root = f"http://{cfg['host']}:{cfg['port']}"
-    bad: list[str] = []
     try:
-        props = _get(f"{root}/props")
-        models = [m.get("id") for m in _get(f"{root}/v1/models").get("data", [])]
-        loras = _get(f"{root}/lora-adapters")
+        state = fetch_state(root)
     except Exception as e:  # noqa: BLE001
         fail(f"連不上推理後端 {root}（先用 start\\啟動推理後端.bat 開好）：{type(e).__name__}: {e}")
-    if not _same_path(props.get("model_path"), cfg["model"]):
-        bad.append(f"後端載入的模型檔 {props.get('model_path')} ≠ config 的 {cfg['model']}")
-    if cfg["alias"] not in models:
-        bad.append(f"後端的 model id {models} 不含 config 的 alias「{cfg['alias']}」（改了 config 沒重開後端？）")
-    want = cfg.get("optional_args", {}).get("--lora")
-    active = [x for x in loras if float(x.get("scale", 0)) != 0]
-    if want:
-        if len(active) != 1 or not _same_path(active[0].get("path"), want) or float(active[0]["scale"]) != 1:
-            bad.append(f"LoRA 不符：config 要 {want}（scale 1），後端是 {loras}")
-    elif active:
-        bad.append(f"config 沒有 --lora，但後端掛著作用中的 LoRA：{active}")
+    props, models, loras = state["props"], state["models"], state["loras"]
+    bad = config_mismatches(state, model_path=cfg["model"], alias=cfg["alias"],
+                            lora=(cfg.get("optional_args") or {}).get("--lora"))
     if bad:
         fail("後端狀態與 config 不符，不跑：\n  " + "\n  ".join(bad))
     return {"build_info": props.get("build_info"), "model_path": props.get("model_path"),
@@ -163,7 +144,8 @@ def run_one(qid: str, turns_file: str, out_file: str) -> int:
     work = os.path.dirname(out_file)
     # --no-persona 由父行程以環境變數傳入；結果記下實際狀態，父行程逐題核對。
     no_persona = os.environ.get("AOFOS_EVAL_NO_PERSONA") == "1"
-    rec: dict = {"qid": qid, "turns": [], "error": None, "persona": not no_persona}
+    no_cache = os.environ.get("AOFOS_EVAL_NO_CACHE") == "1"
+    rec: dict = {"qid": qid, "turns": [], "error": None, "persona": not no_persona, "cache_prompt": not no_cache}
     memory = None
     try:
         llm = LLMClient()
@@ -175,6 +157,11 @@ def run_one(qid: str, turns_file: str, out_file: str) -> int:
         pipeline._set_test_mode(True)   # ＝ /test on
         if not (llm.test_mode and memory.test_mode):
             raise RuntimeError(f"測試模式沒開成（llm={llm.test_mode}, memory={memory.test_mode}）")
+        if no_cache:
+            # 每個請求帶 cache_prompt=false：後端不沿用推理槽裡的舊前綴，每輪從同一個狀態整段算。
+            # 放在 /test on 之後、快照之前：快照的 effective.extra_body 會記到它，
+            # 所以開快取與關快取的組別混在一起時，compare 與 blind_eval make 會擋下。
+            llm.extra_body["cache_prompt"] = False
         rec["snapshot"] = snapshot(persona, llm)   # 本題實際用的參數（父行程逐題比對、寫進 results.json）
 
         for t in turns:
@@ -193,6 +180,8 @@ def run_one(qid: str, turns_file: str, out_file: str) -> int:
                 "reply": res.reply,
                 "prompt_tokens": u and u["prompt_tokens"],
                 "completion_tokens": u and u["completion_tokens"],
+                # 後端回報的計算量：cache_n＝沿用快取的 token 數（--no-cache 時應為 0，用來驗證真的沒沿用）
+                "timings": call and call.get("timings"),
                 "messages": call and call["messages"],
             })
     except Exception as e:  # noqa: BLE001  錯誤寫進結果，由父行程大聲列出
@@ -233,7 +222,7 @@ def launch_info(model_path: str | None) -> dict:
         except OSError:
             continue
         m = _M_RE.search(line)
-        if not m or not _same_path(m.group(2) or m.group(1), model_path):
+        if not m or not same_path(m.group(2) or m.group(1), model_path):
             continue
         n = _NGL_RE.search(line)
         return {"source": f.name, "ngl": int(n.group(1)) if n else None}
@@ -298,6 +287,11 @@ def render_group(group: str, meta: dict, results: dict[str, dict]) -> str:
     return "\n".join(out).rstrip() + "\n"
 
 
+def _suffix(args) -> str:
+    """組別與資料夾名稱的後綴：和正式擂台組條件不同的跑法，名字上就要看得出來。"""
+    return ("_nopersona" if args.no_persona else "") + ("_nocache" if args.no_cache else "")
+
+
 def cmd_run(args) -> int:
     import config
     from core.memory.run_lock import RunLock, lock_path
@@ -306,7 +300,7 @@ def cmd_run(args) -> int:
     if args.questions is None:
         args.questions = os.path.join(config.PROJECT_ROOT, "evaluation", "題本_v2.md")
     if args.group is None:
-        args.group = cfg["alias"] + ("_nopersona" if args.no_persona else "")
+        args.group = cfg["alias"] + _suffix(args)
     qs = parse_questions(args.questions)
     order = ORDER
     if args.only:
@@ -326,11 +320,16 @@ def cmd_run(args) -> int:
     batch = args.batch or datetime.now().strftime("%Y-%m-%d")
     if any(c in batch for c in '\\/:*?"<>|'):
         fail(f"--batch 不能含路徑字元：{batch}")
-    tag = cfg["alias"] + ("_nopersona" if args.no_persona else "")
+    tag = cfg["alias"] + _suffix(args)
     root = os.path.join(config.PROJECT_ROOT, config.RESULT_DIRS["eval"], batch, f"eval_{tag}_{stamp}")
-    os.makedirs(root, exist_ok=True)
+    if os.path.exists(root):
+        # 資料夾名只到秒：同一秒開兩次會寫進同一個資料夾、蓋掉前一次的結果（tools/cache_probe.py 連跑時撞到過）
+        lock.release()
+        fail(f"結果資料夾已存在（同一秒內開了兩次？）：{root}。等一秒再跑。")
+    os.makedirs(root)
     print(f"模型 {cfg['alias']}｜後端 {backend['build_info']}｜LoRA {backend['lora_adapters']}")
     print("人格 system：" + ("❗ 不送（--no-persona）" if args.no_persona else "照常送出"))
+    print("提示詞快取：" + ("❗ 不沿用（--no-cache，每輪整段重算）" if args.no_cache else "照常沿用"))
     print(f"結果資料夾：{root}\n")
     from core.log_window import open_log_window
     if open_log_window("AOFOS log｜自動施測", root):
@@ -348,7 +347,8 @@ def cmd_run(args) -> int:
                 json.dump(qs[q], f, ensure_ascii=False)
             print(f"[{i}/{len(order)}] {q}（{len(qs[q])} 輪）…", flush=True)
             env = dict(os.environ, PYTHONUTF8="1", AOFOS_LOG_DIR=qdir,
-                       AOFOS_EVAL_NO_PERSONA="1" if args.no_persona else "0")
+                       AOFOS_EVAL_NO_PERSONA="1" if args.no_persona else "0",
+                       AOFOS_EVAL_NO_CACHE="1" if args.no_cache else "0")
             try:
                 p = subprocess.run([sys.executable, "-m", "tools.eval_runner", "_one", q, tf, of],
                                    cwd=config.PROJECT_ROOT, env=env, timeout=CHILD_TIMEOUT_S,
@@ -368,6 +368,9 @@ def cmd_run(args) -> int:
                 break
             if r.get("persona") is not (not args.no_persona):
                 failed.append(f"{q}：子行程的人格狀態與 --no-persona 不符（{r.get('persona')}）")
+                break
+            if r.get("cache_prompt") is not (not args.no_cache):
+                failed.append(f"{q}：子行程的快取狀態與 --no-cache 不符（{r.get('cache_prompt')}）")
                 break
             snap = r.get("snapshot")
             if snap is None:
@@ -395,7 +398,8 @@ def cmd_run(args) -> int:
         ngl = f"{cfg.get('ngl', '')}（config 值：找不到這次後端的啟動指令，可能不是用啟動腳本開的）"
     vram = gpu_memory()
     meta = {
-        "模型": f"{cfg['alias']}（{os.path.basename(cfg['model'])}）" + ("｜不送人格 system" if args.no_persona else ""),
+        "模型": f"{cfg['alias']}（{os.path.basename(cfg['model'])}）" + ("｜不送人格 system" if args.no_persona else "")
+                + ("｜不沿用提示詞快取" if args.no_cache else ""),
         "量化": _quant(cfg["model"]),
         "LoRA": os.path.basename(lora) if lora else "無（模型檔本身；合併版或底模）",
         "推理後端": f"llama-server {backend['build_info']}",
@@ -405,7 +409,7 @@ def cmd_run(args) -> int:
         "施測日期": datetime.now().strftime("%Y-%m-%d"),
     }
     with open(os.path.join(root, "results.json"), "w", encoding="utf-8") as f:
-        json.dump({"group": args.group, "persona": not args.no_persona, "meta": meta, "backend": backend, "order": order,
+        json.dump({"group": args.group, "persona": not args.no_persona, "cache_prompt": not args.no_cache, "meta": meta, "backend": backend, "order": order,
                    "snapshot": run_snap, "snapshot_digest": run_snap and digest(run_snap),
                    "results": results, "failed": failed}, f, ensure_ascii=False, indent=2)
 
@@ -469,24 +473,6 @@ def cmd_compare(args) -> int:
     return 0
 
 
-def cmd_combine(args) -> int:
-    parts = []
-    for p in args.groups:
-        if not os.path.isfile(p):
-            fail(f"找不到 {p}", 2)
-        with open(p, encoding="utf-8") as f:
-            parts.append(f.read().strip())
-    head = ("# AOFOS 施測記錄表　v2 題本\n\n"
-            f"> 題本版本：`v2`　由 tools/eval_runner.py 產生並合併（{datetime.now():%Y-%m-%d}）\n"
-            "> 格式同《施測記錄表_v2模板》，由 `blind_eval.py` 解析，不要改結構。\n")
-    if os.path.exists(args.out):
-        fail(f"{args.out} 已存在，不覆寫。換個檔名或先自己移走。")
-    with open(args.out, "w", encoding="utf-8") as f:
-        f.write(head + "\n---\n\n" + "\n\n---\n\n".join(parts) + "\n")
-    print(f"✅ 已合併 {len(parts)} 組：{args.out}")
-    return 0
-
-
 def main() -> int:
     if len(sys.argv) >= 2 and sys.argv[1] == "_one":
         if len(sys.argv) != 5:
@@ -500,11 +486,10 @@ def main() -> int:
     r.add_argument("--batch", default=None, help="批次資料夾名稱（results/eval/ 底下；預設＝當天日期）")
     r.add_argument("--only", default=None, help="只跑指定題號，逗號分隔（驗證用，不產生記錄表區塊）")
     r.add_argument("--no-persona", action="store_true", help="不送人格 system（C22 補測）；組別與資料夾自動加 _nopersona")
+    r.add_argument("--no-cache", action="store_true",
+                   help="每輪請求帶 cache_prompt=false（不沿用提示詞快取）；組別與資料夾自動加 _nocache")
     c = sub.add_parser("compare")
     c.add_argument("results", nargs="+", help="各組的 results.json")
-    m = sub.add_parser("combine")
-    m.add_argument("out", help="輸出的記錄表路徑（已存在就不覆寫）")
-    m.add_argument("groups", nargs="+", help="各組的 記錄表.<組>.md")
     args = ap.parse_args()
     if args.cmd == "compare":   # 只印比對、不寫檔，沒有東西要備
         return cmd_compare(args)
@@ -514,10 +499,9 @@ def main() -> int:
         # 開跑前備一份 source（人格、題本）：這組分數用的是哪一版，日後查得到。失敗只警告。
         backup_items(config.BACKUP_CONFIG, config.PROJECT_ROOT, [("source", None)], "自動施測開跑")
     try:
-        return {"run": cmd_run, "combine": cmd_combine}[args.cmd](args)
+        return cmd_run(args)
     finally:
         # 跑完（含 fail() 中途結束）就備份施測結果，不等下次啟動 AOFOS。
-        # combine 的輸出只有放在 results/eval/ 底下才備得到；放 evaluation/ 的等下次啟動或下次開跑。
         backup_items(config.BACKUP_CONFIG, config.PROJECT_ROOT, [("reports", "eval")], f"自動施測 {args.cmd} 結束")
 
 

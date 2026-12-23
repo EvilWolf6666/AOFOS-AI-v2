@@ -36,6 +36,21 @@ config.py 可能改到一半，本工具不該因此跑不起來。
 
 4. 🔵 **--seed 省略時自動產生一個並寫進對照表**，事後可重跑同一組順序。
 
+─── 用法（日常只需要兩步）────────────────────────────────
+
+  1. 施測跑完 → 產盲評版：雙擊 start/盲評_產生.bat
+     （＝python evaluation/blind_eval.py make；選批次、選組別、確認）
+     自動做：找出這一批的組別（略過 --only 驗證、_nopersona 補測、有失敗的、
+     同組別較舊的那次）、核對各組同條件（第一輪 prompt_tokens、推理後端、人格與取樣參數；
+     不同就擋下）、合併成 <批次>/盲評/記錄表.md、帶入 evaluation/ 的題本與判準、
+     產生每位評審的盲評版與對照表。
+  2. 分數收回後 → 合併：雙擊 start/盲評_合併.bat
+     （＝python evaluation/blind_eval.py merge；選批次）
+     自動找對照表、記錄表、所有填了分數的盲評版與 外部評審/*.md，
+     核對每份的「評審者」與「對照 seed」，結果存成 merge_<時間>.txt／.json（會跟著 results 備份）。
+
+  舊的手動寫法照樣能用：make <記錄表.md> [--questions --rubric …]、merge --key … --record … --scores …
+
 離開碼
   0 = 正常
   1 = 記錄表格式不對 / 有殘留字串需人工確認
@@ -113,6 +128,15 @@ SECTION_RE = re.compile(r'^#{2,4}\s*([A-Z]\d+)(?:[｜|│]|\s|$)')
 #    形狀同檔頭第 2 點——**讓失敗方式變成看得見的那一種。**
 SHARE_OPEN = re.compile(r'^\s*<!--\s*給評審\s*-->\s*$')
 SHARE_CLOSE = re.compile(r'^\s*<!--\s*/給評審\s*-->\s*$')
+
+# 評審者欄位（待辦 P9）：分數檔與記錄表各自寫明「誰評的」，存在檔案本身。
+# 🔴 為什麼現在就加：評分紀錄是持久化資料，日後要回頭重評舊版本時，
+#    沒寫評審者的舊檔只能靠檔名猜，而檔名改過就對不回來（〈現況-開場〉〈核心原則〉第二列）。
+RATER_RE = re.compile(r'^\s*評審者\s*[：:]\s*(.*?)\s*$')
+SEED_RE = re.compile(r'^\s*對照\s*seed\s*[：:]\s*(\d+)\s*$')
+
+# 判準裡指名輪次的寫法（T1、T2…）。用來核對「判準要看的那一輪，題本裡真的有」。
+TURN_REF_RE = re.compile(r'\bT(\d+)\b')
 
 
 def parse_sections(path, require_marker=False):
@@ -226,6 +250,26 @@ def parse_record(lines):
     return groups, samples
 
 
+def rubric_turn_refs(path):
+    """判準檔每題指名的輪次 {題號: {輪號,...}}，標頭與內文都算（標頭寫「看 T3」）。"""
+    out, cur = {}, None
+    with open(path, encoding='utf-8') as f:
+        for line in f.read().split('\n'):
+            m = SECTION_RE.match(line)
+            if m:
+                cur = m.group(1)
+                out.setdefault(cur, set())
+            if cur is not None:
+                out[cur].update(int(n) for n in TURN_REF_RE.findall(line))
+    return out
+
+
+def count_turns(lines):
+    """題本一題的輪數＝給評審區塊裡 ``` 圍起來的段數（每段一輪使用者輸入）。"""
+    fences = sum(1 for l in lines if l.strip().startswith('```'))
+    return fences // 2
+
+
 def collect_secrets(groups):
     """組別身分字串，用於事後殘留檢查（不用於自動取代）。"""
     secrets = set()
@@ -313,6 +357,26 @@ def cmd_make(args):
                 print(f'   {q}', file=sys.stderr)
             return 1
 
+    # 前置檢查一之三：判準指名的輪次，題本裡必須存在（〈現況-評測〉第五節第 4 點）。
+    # 判準寫「看 T4」而題本那題只有三輪時，評審會評到不存在的一輪或自己挑一輪，
+    # 而給出的分數看起來完全正常。
+    if questions and rubric:
+        refs = rubric_turn_refs(args.rubric)
+        over = []
+        for q in qids:
+            n = count_turns(questions[q])
+            want = refs.get(q) or set()
+            if n == 0:
+                over.append(f'{q}：題本給評審區塊裡數不到任何一輪（沒有 ``` 段落）')
+            elif want and max(want) > n:
+                over.append(f'{q}：判準指名 T{max(want)}，題本只有 {n} 輪')
+        if over:
+            print('🔴 判準指名的輪次與題本對不上：', file=sys.stderr)
+            for x in over:
+                print(f'   {x}', file=sys.stderr)
+            print('   ⚠️ 未產生任何檔案。', file=sys.stderr)
+            return 1
+
     # 前置檢查二：空輸出。
     # 空的 <<< >>> 靜默進盲評版時，那一題無法評分，而評分者看不出是漏貼還是模型沒回。
     holes = []
@@ -385,7 +449,11 @@ def cmd_make(args):
                  f'> 一行一個，格式 `代號: 分數`。尺度 {SCORE_MIN:g}～{SCORE_MAX:g}，'
                  f'可用 {SCORE_STEP:g} 分（例：`1.5`），**只到 {SCORE_STEP:g}，不要更細**——'
                  f'再細的數字沒有判準支撐。',
-                 '> 介於兩格之間才用半分；不確定的留空不要猜。', ''])
+                 '> 介於兩格之間才用半分；不確定的留空不要猜。',
+                 '> 下面那行的「評審者」要填（產生時帶了 --raters 會自動填好），merge 靠它認人、存在檔案裡。', '',
+                 '評審者: {RATER}',
+                 f'對照 seed: {{SEED}}',
+                 '> ↑ 這行不要改：merge 用它確認這份分數對的是同一張對照表（舊的盲評版混進來會被擋下）。', ''])
     for q in qids:
         if (q in scored_set) if scored_set is not None else (q[0] in SCORED_PREFIXES):
             for n in range(1, len(groups) + 1):
@@ -411,7 +479,7 @@ def cmd_make(args):
     #    刻意不為每位評審各洗一次牌：那會變成一位評審一張對照表，
     #    而 merge 目前設計為單一對照表；多表還原的錯誤不會有任何徵兆。
     raters = [r.strip() for r in args.raters.split(',') if r.strip()] if args.raters else []
-    blind_text = '\n'.join(head + body)
+    blind_text = '\n'.join(head + body)   # 評審者行留 {RATER}，寫檔時各自代入
 
     # 🔴 標準答案殘留檢查，**排在寫檔之前**。
     # 白名單已經擋掉絕大部分，這是最後一道；而它與下方的 collect_secrets
@@ -420,7 +488,7 @@ def cmd_make(args):
     # ⇒ 先擋再產生（同〈現況-原則〉〈錯誤處理的兩種取向〉「先確認結果有效，再做不可逆的那一步」）。
     if questions or rubric:
         marks = [w for w in ('標準答案', '判讀重點', '參考答案', '正解')
-                 if w in blind_text]
+                 if w in blind_text]   # {RATER} 佔位不含這些字，代入前檢查即可
         if marks:
             print('🔴 評分表裡出現下列字眼，'
                   '**很可能是不該外流的段落漏在白名單內**：', file=sys.stderr)
@@ -437,12 +505,12 @@ def cmd_make(args):
         for r in raters:
             p = os.path.join(outdir, f'{stem}.盲評版.{r}.md')
             with open(p, 'w', encoding='utf-8', newline='\n') as f:
-                f.write(blind_text)
+                f.write(blind_text.replace('{RATER}', r).replace('{SEED}', str(seed)))
             written.append(p)
     else:
         p = os.path.join(outdir, f'{stem}.盲評版.md')
         with open(p, 'w', encoding='utf-8', newline='\n') as f:
-            f.write(blind_text)
+            f.write(blind_text.replace('{RATER}', '').replace('{SEED}', str(seed)))
         written.append(p)
 
     key = {
@@ -513,14 +581,23 @@ def cmd_make(args):
 # ══════════════════════════ merge ══════════════════════════
 
 def parse_scores(path):
-    """讀填好的盲評版或純分數檔，回傳 {代號: 分數}。空值略過。
+    """讀填好的盲評版或純分數檔，回傳 ({代號: 分數}, 錯誤清單, 評審者)。空值略過。
+    評審者取檔內第一個「評審者:」行；沒有或空白時回 None（呼叫端退回檔名並警告）。
 
     ⚠️ 尺度不合法時**不靜默略過**——略過的話那一題會變成「沒填」，
     而「填錯」與「沒填」在下游長得一模一樣。
     """
-    out, bad = {}, []
+    out, bad, rater, seed = {}, [], None, None
     with open(path, encoding='utf-8') as f:
         for i, line in enumerate(f, 1):
+            rm = RATER_RE.match(line.rstrip('\n'))
+            if rm and rater is None:
+                rater = rm.group(1) or None
+                continue
+            sm = SEED_RE.match(line.rstrip('\n'))
+            if sm and seed is None:
+                seed = int(sm.group(1))
+                continue
             m = SCORE_LINE_RE.match(line.rstrip('\n'))
             if m:
                 v, err = parse_score_value(
@@ -529,7 +606,7 @@ def parse_scores(path):
                     bad.append(err)
                 else:
                     out[m.group(1)] = v
-    return out, bad
+    return out, bad, rater, seed
 
 
 def parse_record_scores(path, titles):
@@ -548,8 +625,13 @@ def parse_record_scores(path, titles):
     gi, qid = -1, None
     order = {t: i for i, t in enumerate(titles)}
     unknown_titles = []
+    rater = None   # 記錄表檔頭（第一個組別之前）的「評審者：」；記錄表分數欄是誰填的
     with open(path, encoding='utf-8') as f:
         for line in f:
+            if gi < 0 and rater is None:
+                rm = RATER_RE.match(line.strip().lstrip('>').strip().replace('`', ''))
+                if rm and rm.group(1) and set(rm.group(1)) != {'_'}:
+                    rater = rm.group(1)
             m = GROUP_RE.match(line)
             if m:
                 t = m.group(1).strip()
@@ -573,7 +655,7 @@ def parse_record_scores(path, titles):
                     bad_scores.append(err)
                 else:
                     out[gi][qid] = v
-    return out, unknown_titles, flags, bad_scores
+    return out, unknown_titles, flags, bad_scores, rater
 
 
 # 門檻的成立條件。🔴 **這三個值與下方的分數門檻是綁在一起的**，
@@ -618,7 +700,11 @@ def print_threshold(df, full, n_raters):
     print('   本工具只算數字，不下結論。')
 
 
+LAST_MERGE = {}   # 最近一次 merge 的結構化結果（cmd_merge_auto 寫成 json 落檔）
+
+
 def cmd_merge(args):
+    LAST_MERGE.clear()
     if not os.path.isfile(args.key):
         print(f'🔴 找不到對照表：{args.key}', file=sys.stderr)
         return 2
@@ -638,6 +724,7 @@ def cmd_merge(args):
 
     # {rater: {gi: {qid: score}}}
     table, unknown, missing = OrderedDict(), [], []
+    sources = {}      # 評審者名稱 → 來源檔名（印在輸出裡，事後查得到誰評的、從哪份來）
     bad_scores = []   # 尺度不合法的分數，最後一次全部列出再失敗
 
     # 來源一：記錄表（未盲，邪狼那欄）。組別標題直接對應，不經代號。
@@ -645,15 +732,21 @@ def cmd_merge(args):
         if not os.path.isfile(args.record):
             print(f'🔴 找不到記錄表：{args.record}', file=sys.stderr)
             return 2
-        rec, bad_titles, flags, bad = parse_record_scores(args.record, titles)
+        rec, bad_titles, flags, bad, rec_rater = parse_record_scores(args.record, titles)
         bad_scores += bad
         if bad_titles:
             print('🔴 記錄表裡的組別標題不在對照表中，兩者不是同一輪：', file=sys.stderr)
             for t in bad_titles:
                 print(f'   組別：{t}', file=sys.stderr)
             return 1
-        name = os.path.splitext(os.path.basename(args.record))[0] + '（記錄表）'
+        stem = os.path.splitext(os.path.basename(args.record))[0]
+        if rec_rater:
+            name = f'{rec_rater}（記錄表）'
+        else:
+            name = stem + '（記錄表）'
+            print(f'⚠️ 記錄表檔頭沒有填「評審者：」，暫用檔名「{stem}」當評審者名稱（待辦 P9）。')
         table[name] = rec
+        sources[name] = os.path.basename(args.record)
 
     else:
         flags = None
@@ -663,9 +756,27 @@ def cmd_merge(args):
         if not os.path.isfile(p):
             print(f'🔴 找不到分數檔：{p}', file=sys.stderr)
             return 2
-        r = os.path.splitext(os.path.basename(p))[0]
-        scores, bad = parse_scores(p)
+        scores, bad, declared, fseed = parse_scores(p)
         bad_scores += bad
+        if fseed is None:
+            print(f'⚠️ {os.path.basename(p)} 沒有「對照 seed」行（舊版盲評版或手寫分數檔），'
+                  '無法確認它對的是這張對照表。')
+        elif fseed != key.get('seed'):
+            # 上一次 make 產的盲評版混進來時，代號會對到錯的組別，而 merge 原本不會報錯
+            print(f'🔴 {os.path.basename(p)} 的對照 seed 是 {fseed}，'
+                  f'對照表是 {key.get("seed")}：這份分數屬於另一次 make，不能合併。', file=sys.stderr)
+            return 1
+        if declared:
+            r = declared
+        else:
+            r = os.path.splitext(os.path.basename(p))[0]
+            print(f'⚠️ {os.path.basename(p)} 沒有填「評審者:」，暫用檔名當評審者名稱（待辦 P9）。')
+        if r in table:
+            # 同一位評審出現兩次會被算成兩票，平均被拉向他，而輸出看起來正常
+            print(f'🔴 評審者「{r}」出現在兩份分數來源（{sources.get(r)}、{os.path.basename(p)}），'
+                  '同一人不能算兩票。', file=sys.stderr)
+            return 1
+        sources[r] = os.path.basename(p)
         table[r] = defaultdict(dict)
         for code, val in scores.items():
             gi = key['map'].get(code)
@@ -679,12 +790,28 @@ def cmd_merge(args):
               file=sys.stderr)
         return 1
 
+    # 一分都沒填的來源（最常見：記錄表只拿來對照、沒填自己的分數）整個略過：
+    # 不算進評分者人數、不印 14×N 行缺題清單，只印一行。部分沒填的照下面「缺評」處理。
+    empty = [r for r in table
+             if all(v is None for gi in range(len(titles)) for v in table[r][gi].values())]
+    for r in empty:
+        print(f'⚠️ 略過 {r}（{sources[r]}）：一分都沒填，不算評分者。')
+        del table[r]
+    if empty:
+        print()
+    if not table:
+        print('🔴 所有分數來源都是空的，沒有分數可合併。', file=sys.stderr)
+        return 1
+
     raters = table  # 下游沿用同一個名字
+    # 缺評（待辦 C23）：空欄＝沒評，不是 0 分。缺題的評審對該組不進平均，並且大聲列出。
+    lack = defaultdict(int)   # (評審者, 組別索引) → 缺幾題
     for r in table:
         for q in scored_qids:
             for gi in range(len(titles)):
                 if table[r][gi].get(q) is None:
                     missing.append(f'{r}: {titles[gi]} / {q}')
+                    lack[(r, gi)] += 1
 
     if bad_scores:
         print(f'🔴 下列分數不合尺度（0～{SCORE_MAX:g}，{SCORE_STEP:g} 的倍數）：',
@@ -701,7 +828,7 @@ def cmd_merge(args):
             print(f'   {x}', file=sys.stderr)
         return 1
     if missing:
-        print('⚠️ 下列題目沒有分數，總分不完整：')
+        print('⚠️ 下列題目沒有分數（空欄＝沒評，不當 0 分）：')
         for x in missing:
             print(f'   {x}')
         print()
@@ -710,6 +837,7 @@ def cmd_merge(args):
     df = len(scored_qids) - 1
     print(f'來源：{key["source"]}　seed={key["seed"]}　'
           f'計分題 {len(scored_qids)} 題　滿分 {fmt_score(full)}')
+    print('評審者：' + '、'.join(f'{r}（{sources[r]}）' for r in raters))
     print()
 
     header = f'{"題號":<6}' + ''.join(f'{t:<14}' for t in titles)
@@ -726,27 +854,60 @@ def cmd_merge(args):
         for gi in range(len(titles)):
             vals = [table[r][gi].get(q) for q in scored_qids]
             got = sum(v for v in vals if v is not None)
-            row += f'{f"{fmt_score(got)}/{fmt_score(full)}":<14}'
+            cell = f'{fmt_score(got)}/{fmt_score(full)}'
+            if lack.get((r, gi)):
+                cell += f'（缺{lack[(r, gi)]}）'   # 不完整的總分不能拿來比
+            row += f'{cell:<14}'
         print(row)
         print()
 
+    LAST_MERGE.update({
+        'source': key['source'], 'seed': key['seed'], 'scored': scored_qids, 'full': full,
+        'groups': titles, 'models': models,
+        'raters': {r: sources[r] for r in raters},
+        'scores': {r: {titles[gi]: {q: table[r][gi].get(q) for q in scored_qids}
+                       for gi in range(len(titles))} for r in raters},
+        'missing': missing,
+    })
     if len(raters) >= 2:
-        print(f'── {len(raters)} 位評分者的平均與差距 ──')
-        avg = {}
+        print(f'── {len(raters)} 位評分者的平均與差距（只算該組評完整的評審）──')
+        avg, used = {}, {}
         for gi, t in enumerate(titles):
             tot = []
             for r in raters:
-                vals = [table[r][gi].get(q) for q in scored_qids]
-                tot.append(sum(v for v in vals if v is not None))
-            avg[gi] = sum(tot) / len(tot)
-            print(f'{t:<14}{avg[gi]:.2f}/{fmt_score(full)}　（{models[gi]}）')
+                if lack.get((r, gi)):
+                    continue   # 缺題的評審對這一組不進平均（待辦 C23）
+                tot.append(sum(table[r][gi][q] for q in scored_qids))
+            used[gi] = len(tot)
+            if tot:
+                avg[gi] = sum(tot) / len(tot)
+                print(f'{t:<14}{avg[gi]:.2f}/{fmt_score(full)}　{len(tot)} 位　（{models[gi]}）')
+            else:
+                avg[gi] = None
+                print(f'{t:<14}—　沒有任何評審把這組評完整　（{models[gi]}）')
+        skipped = [f'{r} / {titles[gi]}（缺 {n} 題）' for (r, gi), n in lack.items() if n]
+        LAST_MERGE['average'] = {titles[gi]: avg[gi] for gi in avg}
+        LAST_MERGE['average_n'] = {titles[gi]: used[gi] for gi in used}
+        LAST_MERGE['not_in_average'] = skipped
+        if skipped:
+            print('⚠️ 不進平均：' + '；'.join(skipped))
         print()
         for a in range(len(titles)):
             for b in range(a + 1, len(titles)):
+                if avg[a] is None or avg[b] is None:
+                    print(f'{titles[a]} vs {titles[b]}：無法比較（有一組沒有完整評分）')
+                    continue
                 d = abs(avg[a] - avg[b])
-                print(f'{titles[a]} vs {titles[b]}：差距 {d:.2f} 分')
+                note = '' if used[a] == used[b] else f'（評審人數不同：{used[a]} 對 {used[b]}）'
+                print(f'{titles[a]} vs {titles[b]}：差距 {d:.2f} 分{note}')
         print()
-        print_threshold(df, full, len(raters))
+        n_eff = min(used.values()) if used else 0
+        if n_eff == 0:
+            print('🔴 有組別沒有任何完整評分，門檻不適用。')
+        else:
+            if n_eff != len(raters):
+                print(f'⚠️ 門檻照「各組完整評審人數的最小值」{n_eff} 位查表（不是總人數 {len(raters)}）。')
+            print_threshold(df, full, n_eff)
 
         # 逐題一致率：兩人時才有意義，多於兩人不自動算（配對怎麼取要人決定）
         if len(raters) == 2:
@@ -784,6 +945,323 @@ def cmd_merge(args):
     return 0
 
 
+
+# ══════════════════════════ 批次自動化 ══════════════════════════
+# 目的：一輪施測跑完後，只要指定「哪一批」，其餘（找組別、合併記錄表、帶題本與判準、
+# 找分數檔、存合併結果）都自動做，避免人工挑檔挑錯或挑到舊的。
+#
+# 🔴 仍然不 import 專案任何模組（檔頭的零耦合原則）：路徑一律從本檔位置往上推，
+#    目錄慣例是 eval_runner 的輸出（results/eval/<批次>/eval_<組別>_<時間>/）。
+#    慣例改了，這裡找不到東西會大聲失敗，不會猜。
+
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+EVAL_ROOT = os.path.join(PROJECT_ROOT, 'results', 'eval')
+DEFAULT_QUESTIONS = os.path.join(PROJECT_ROOT, 'evaluation', '題本_v2.md')
+DEFAULT_RUBRIC = os.path.join(PROJECT_ROOT, 'evaluation', '判準_v2.md')
+BLIND_DIRNAME = '盲評'
+DEFAULT_RATERS = 'R1,R2,R3'
+RUN_DIR_RE = re.compile(r'^eval_(.+)_(\d{8}_\d{6})$')
+
+
+def ask(prompt, default=''):
+    """互動輸入；沒有終端（被別的程式呼叫）時直接用預設值。"""
+    try:
+        got = input(prompt).strip()
+    except EOFError:
+        return default
+    return got or default
+
+
+def list_batches():
+    """results/eval/ 底下的批次資料夾，新到舊（看資料夾修改時間）。"""
+    if not os.path.isdir(EVAL_ROOT):
+        return []
+    out = [os.path.join(EVAL_ROOT, d) for d in os.listdir(EVAL_ROOT)
+           if os.path.isdir(os.path.join(EVAL_ROOT, d))]
+    return sorted(out, key=os.path.getmtime, reverse=True)
+
+
+def pick_batch(need_blind=False):
+    """互動選批次。need_blind＝只列已經有盲評資料夾的（merge 用）。"""
+    cands = list_batches()
+    if need_blind:
+        cands = [b for b in cands if os.path.isdir(os.path.join(b, BLIND_DIRNAME))]
+    if not cands:
+        print(f'🔴 {EVAL_ROOT} 底下找不到可用的批次資料夾。', file=sys.stderr)
+        return None
+    print('批次（新到舊）：')
+    for i, b in enumerate(cands, 1):
+        print(f'  {i}. {os.path.basename(b)}')
+    got = ask('選哪一批？輸入編號，Enter＝1：', '1')
+    if not got.isdigit() or not 1 <= int(got) <= len(cands):
+        print(f'🔴 沒有編號 {got}。', file=sys.stderr)
+        return None
+    return cands[int(got) - 1]
+
+
+def discover_runs(batch):
+    """
+    找出批次裡可以進盲評的組別。回傳 (可用, 略過)；略過的每筆附原因，一律印出來。
+
+    規則（每一條都是為了「不選錯、不選到舊的」）：
+      · 沒有「記錄表.<組別>.md」＝用 --only 跑的驗證，不完整 → 略過
+      · results.json 的 failed 不是空的＝有題目失敗 → 略過
+      · 組別名稱以 _nopersona 結尾＝不帶人格的補測，不是擂台組 → 略過
+      · 同一個組別名稱跑了不只一次 → 只取最新那次，舊的列為略過
+    """
+    runs, skipped = [], []
+    for d in sorted(os.listdir(batch)):
+        full = os.path.join(batch, d)
+        m = RUN_DIR_RE.match(d)
+        if not (os.path.isdir(full) and m):
+            continue
+        res_p = os.path.join(full, 'results.json')
+        blocks = [f for f in os.listdir(full) if f.startswith('記錄表.') and f.endswith('.md')]
+        if not os.path.isfile(res_p):
+            skipped.append((d, '沒有 results.json'))
+            continue
+        if not blocks:
+            skipped.append((d, '沒有組別區塊（--only 驗證跑，不完整）'))
+            continue
+        with open(res_p, encoding='utf-8') as f:
+            res = json.load(f)
+        if res.get('failed'):
+            skipped.append((d, f'有題目失敗：{res["failed"]}'))
+            continue
+        group = res.get('group') or m.group(1)
+        if group.endswith('_nopersona'):
+            skipped.append((d, '不帶人格的補測（_nopersona）'))
+            continue
+        runs.append({'dir': d, 'path': full, 'group': group, 'stamp': m.group(2),
+                     'block': os.path.join(full, blocks[0]), 'res': res})
+    latest = {}
+    for r in runs:
+        if r['group'] not in latest or r['stamp'] > latest[r['group']]['stamp']:
+            latest[r['group']] = r
+    keep = []
+    for r in runs:
+        if latest[r['group']] is r:
+            keep.append(r)
+        else:
+            skipped.append((r['dir'], f'同組別有更新的一次（{latest[r["group"]]["dir"]}）'))
+    return keep, skipped
+
+
+def check_comparable(runs):
+    """
+    擂台各組必須同條件（施測前六步第 4、5 步）。回傳錯誤訊息清單，空＝可比。
+      · 每題第一輪 prompt_tokens 必須相同（模板與送出內容對齊；不同＝該組分數作廢）
+      · 推理後端（版本）必須相同
+      · 都有參數快照時：人格雜湊、送不送人格、實際取樣參數必須相同
+    """
+    errs = []
+    qs = runs[0]['res'].get('order') or []
+    odd = defaultdict(list)   # 組別 → [(題號, 與多數的差)]：哪一組跟大家不一樣
+    for q in qs:
+        vals = []
+        for r in runs:
+            t = ((r['res'].get('results') or {}).get(q) or {}).get('turns') or [{}]
+            vals.append(t[0].get('prompt_tokens'))
+        if None in vals or len(set(vals)) != 1:
+            known = [v for v in vals if v is not None]
+            mode = max(set(known), key=known.count) if known else None
+            for r, v in zip(runs, vals):
+                if v != mode:
+                    odd[r['group']].append((q, None if v is None or mode is None else v - mode))
+    for g, items in odd.items():
+        diffs = sorted({d for _, d in items if d is not None})
+        how = f'差 {"、".join(f"{d:+d}" for d in diffs)} token' if diffs else '缺資料'
+        errs.append(f'{g}：{len(items)} 題的第一輪 prompt_tokens 和其他組不同（{how}；'
+                    f'例：{"、".join(q for q, _ in items[:3])}）')
+    backs = {(r['res'].get('meta') or {}).get('推理後端') for r in runs}
+    if len(backs) != 1:
+        # 後端版本不同時數值本來就不同，分數差距分不出是模型還是後端（261213-接手收尾-15）
+        errs.append('推理後端版本不同：' + '、'.join(
+            f'{r["group"]}={(r["res"].get("meta") or {}).get("推理後端")}' for r in runs))
+    snaps = [r['res'].get('snapshot') for r in runs]
+    if all(snaps):
+        for key in ('persona_sha256', 'persona_sent', 'effective'):
+            vals = [json.dumps(sn.get(key), ensure_ascii=False, sort_keys=True) for sn in snaps]
+            if len(set(vals)) != 1:
+                errs.append(f'參數快照的 {key} 不同：' + '、'.join(r['group'] for r in runs))
+    elif any(snaps):
+        errs.append('有的組有參數快照、有的沒有（新舊 eval_runner 混用），人格與參數無法核對')
+    else:
+        print('⚠️ 各組都沒有參數快照（舊版 eval_runner），只能核對 prompt_tokens。')
+    return errs
+
+
+def rubric_stamp(path):
+    """判準檔頭第一個校正戳（給人肉眼核對副本是不是最新版）。"""
+    with open(path, encoding='utf-8') as f:
+        for line in f:
+            if '校正戳' in line or '最後修改' in line:
+                return line.strip()[:120]
+    return '（檔頭沒有校正戳）'
+
+
+def cmd_make_batch(args):
+    batch = args.record if args.record else pick_batch()
+    if not batch:
+        return 2
+    batch = os.path.abspath(batch)
+    runs, skipped = discover_runs(batch)
+    print(f'\n批次：{batch}')
+    for d, why in skipped:
+        print(f'  略過 {d}：{why}')
+    if not runs:
+        print('🔴 這一批沒有可以進盲評的組別。', file=sys.stderr)
+        return 1
+    if args.groups:
+        want = [g.strip() for g in args.groups.split(',') if g.strip()]
+        lack = [g for g in want if g not in {r['group'] for r in runs}]
+        if lack:
+            print(f'🔴 --groups 指定的組別不在這一批的可用組別裡：{lack}', file=sys.stderr)
+            return 1
+        runs = [r for r in runs if r['group'] in want]
+    else:
+        print('可用組別：')
+        for i, r in enumerate(runs, 1):
+            print(f'  {i}. {r["group"]}（{r["dir"]}）')
+        if not args.yes:
+            got = ask('要比哪幾組？輸入編號（逗號分隔），Enter＝全部：', '')
+            if got:
+                try:
+                    idx = sorted({int(x) for x in got.replace('，', ',').split(',') if x.strip()})
+                    runs = [runs[i - 1] for i in idx]
+                except (ValueError, IndexError):
+                    print(f'🔴 看不懂「{got}」。', file=sys.stderr)
+                    return 1
+    if len(runs) < 2:
+        print('🔴 至少要兩組才能盲評比較。', file=sys.stderr)
+        return 1
+    errs = check_comparable(runs)
+    if errs:
+        print('🔴 這幾組不是同條件，不能放在同一輪比（施測前六步）：', file=sys.stderr)
+        for e in errs:
+            print(f'   {e}', file=sys.stderr)
+        print('   ⚠️ 未產生任何檔案。拿掉不同條件的那組再跑（--groups 或重選編號）。', file=sys.stderr)
+        return 1
+
+    questions = args.questions or DEFAULT_QUESTIONS
+    rubric = args.rubric or DEFAULT_RUBRIC
+    for label, pth in (('題本', questions), ('判準', rubric)):
+        if not os.path.isfile(pth):
+            print(f'🔴 找不到{label}：{pth}', file=sys.stderr)
+            return 2
+    raters = args.raters or (DEFAULT_RATERS if args.yes else
+                             ask(f'評審名單（逗號分隔），Enter＝{DEFAULT_RATERS}：', DEFAULT_RATERS))
+    outdir = os.path.join(batch, BLIND_DIRNAME)
+    record = os.path.join(outdir, '記錄表.md')
+
+    print()
+    print('將要產生：')
+    print(f'  組別：{"、".join(r["group"] for r in runs)}')
+    print(f'  題本：{questions}')
+    print(f'  判準：{rubric}')
+    print(f'        {rubric_stamp(rubric)}')
+    print('        ⚠️ 判準正本在專案文件；這份是副本，上面這行和專案裡的不同就先更新副本。')
+    print(f'  評審：{raters}')
+    print(f'  輸出：{outdir}')
+    if not args.yes and ask('確定？(y/N)：', 'n').lower() != 'y':
+        print('已取消，未產生任何檔案。')
+        return 1
+
+    if os.path.exists(record) and not args.force:
+        print(f'🔴 {record} 已存在（這一批做過盲評）。要重做加 --force；'
+              '評審手上的舊盲評版會作廢。', file=sys.stderr)
+        return 1
+    os.makedirs(outdir, exist_ok=True)
+    head = ('# AOFOS 施測記錄表　v2 題本\n\n'
+            f'> 題本版本：`v2`　由 blind_eval.py 從批次「{os.path.basename(batch)}」自動合併\n'
+            '> 評審者：`邪狼`\n'
+            '> 格式同《施測記錄表_v2模板》，由 `blind_eval.py` 解析，不要改結構。'
+            '分數填在各題的 **評分**：_/2。\n')
+    parts = []
+    for r in runs:
+        with open(r['block'], encoding='utf-8') as f:
+            parts.append(f.read().strip())
+    with open(record, 'w', encoding='utf-8', newline='\n') as f:
+        f.write(head + '\n---\n\n' + '\n\n---\n\n'.join(parts) + '\n')
+    print(f'✅ {record}')
+
+    mk_args = argparse.Namespace(record=record, seed=args.seed, outdir=outdir,
+                                 include=args.include, raters=raters,
+                                 questions=questions, rubric=rubric, force=args.force)
+    return cmd_make(mk_args)
+
+
+class _Tee:
+    """同時寫到畫面與檔案（merge 的結果要落檔，不能只印在畫面上）。"""
+    def __init__(self, *streams):
+        self.streams = streams
+
+    def write(self, s):
+        for st in self.streams:
+            st.write(s)
+
+    def flush(self):
+        for st in self.streams:
+            st.flush()
+
+
+def _has_scores(path):
+    with open(path, encoding='utf-8') as f:
+        return any(SCORE_LINE_RE.match(l.rstrip('\n')) for l in f)
+
+
+def cmd_merge_auto(args):
+    """merge 只給資料夾（或什麼都不給、互動選批次）：自動找對照表、記錄表、分數檔，結果落檔。"""
+    folder = args.folder
+    if not folder:
+        b = pick_batch(need_blind=True)
+        if not b:
+            return 2
+        folder = os.path.join(b, BLIND_DIRNAME)
+    elif os.path.isdir(os.path.join(folder, BLIND_DIRNAME)):
+        folder = os.path.join(folder, BLIND_DIRNAME)   # 給的是批次資料夾也接受
+    folder = os.path.abspath(folder)
+    keys = [f for f in os.listdir(folder) if f.endswith('.對照表.json')]
+    if len(keys) != 1:
+        print(f'🔴 {folder} 裡的對照表要剛好一份，現在有 {len(keys)} 份：{keys}', file=sys.stderr)
+        return 1
+    key_p = os.path.join(folder, keys[0])
+    stem = keys[0][:-len('.對照表.json')]
+    record = os.path.join(folder, f'{stem}.md')
+    cands = sorted(os.path.join(folder, f) for f in os.listdir(folder)
+                   if f.startswith(f'{stem}.盲評版.') and f.endswith('.md'))
+    ext = os.path.join(folder, '外部評審')
+    if os.path.isdir(ext):
+        cands += sorted(os.path.join(ext, f) for f in os.listdir(ext) if f.endswith('.md'))
+    scores, empty = [], []
+    for c in cands:
+        (scores if _has_scores(c) else empty).append(c)
+    stamp = __import__('datetime').datetime.now().strftime('%Y%m%d_%H%M%S')
+    out_txt = os.path.join(folder, f'merge_{stamp}.txt')
+    mg_args = argparse.Namespace(key=key_p, record=record if os.path.isfile(record) else None,
+                                 scores=scores)
+    with open(out_txt, 'w', encoding='utf-8', newline='\n') as f:
+        old_out, old_err = sys.stdout, sys.stderr
+        sys.stdout, sys.stderr = _Tee(old_out, f), _Tee(old_err, f)
+        try:
+            print(f'合併資料夾：{folder}')
+            print(f'對照表：{keys[0]}　記錄表：{"有" if mg_args.record else "沒有"}')
+            print('分數檔：' + ('、'.join(os.path.relpath(s, folder) for s in scores) or '（無）'))
+            for e in empty:
+                print(f'  略過 {os.path.relpath(e, folder)}：裡面沒有任何分數（未填的空白版）')
+            print()
+            code = cmd_merge(mg_args)
+        finally:
+            sys.stdout, sys.stderr = old_out, old_err
+    if code == 0 and LAST_MERGE:
+        out_json = os.path.join(folder, f'merge_{stamp}.json')
+        with open(out_json, 'w', encoding='utf-8', newline='\n') as f:
+            json.dump(LAST_MERGE, f, ensure_ascii=False, indent=2, sort_keys=True)
+        print(f'\n✅ 結果已存：{out_txt}\n✅ {out_json}')
+    else:
+        print(f'\n⚠️ 合併沒有成功，畫面輸出仍存在：{out_txt}')
+    return code
+
 # ══════════════════════════ CLI ══════════════════════════
 
 def main():
@@ -792,7 +1270,13 @@ def main():
     sub = ap.add_subparsers(dest='cmd', required=True)
 
     mk = sub.add_parser('make', help='記錄表 → 盲評版 ＋ 對照表')
-    mk.add_argument('record', help='填好的施測記錄表 .md')
+    mk.add_argument('record', nargs='?', default=None,
+                    help='施測記錄表 .md，或 results/eval/ 底下的批次資料夾（自動找組別、合併）；'
+                         '省略＝互動選批次')
+    mk.add_argument('--groups', default=None,
+                    help='批次模式：只比這幾組（組別名稱，逗號分隔）。省略則互動選或全部')
+    mk.add_argument('--yes', action='store_true',
+                    help='批次模式：不問、照預設與參數直接產生')
     mk.add_argument('--seed', type=int, default=None,
                     help='固定打亂順序。省略則自動產生一個並寫進對照表')
     mk.add_argument('--outdir', default=None, help='輸出目錄，預設與記錄表同目錄')
@@ -810,16 +1294,20 @@ def main():
                     help='判準 .md 路徑。給了就把每題的判分界線注入評分表')
     mk.add_argument('--force', action='store_true',
                     help='對照表已存在時仍重產（評審手上的舊盲評版作廢）。預設拒絕覆寫')
-    mk.set_defaults(func=cmd_make)
+    mk.set_defaults(func=lambda a: cmd_make(a) if a.record and os.path.isfile(a.record)
+                    else cmd_make_batch(a))
 
     mg = sub.add_parser('merge', help='對照表 ＋ 分數檔 → 開盲、合併、算差距')
-    mg.add_argument('--key', required=True, help='make 產出的 .對照表.json')
+    mg.add_argument('folder', nargs='?', default=None,
+                    help='盲評資料夾或批次資料夾：自動找對照表、記錄表、分數檔，結果存成 merge_<時間>.txt/.json。'
+                         '省略且沒給 --key＝互動選批次')
+    mg.add_argument('--key', default=None, help='make 產出的 .對照表.json（手動模式）')
     mg.add_argument('--record', default=None,
                     help='填好的施測記錄表 .md，直接讀其中的 `**評分**：n/2`'
                          '（未盲那一欄，免手抄）')
     mg.add_argument('--scores', nargs='*', default=[],
                     help='填好的盲評版或純分數檔，可給多個（每位盲評者一份）')
-    mg.set_defaults(func=cmd_merge)
+    mg.set_defaults(func=lambda a: cmd_merge(a) if a.key else cmd_merge_auto(a))
 
     args = ap.parse_args()
     return args.func(args)

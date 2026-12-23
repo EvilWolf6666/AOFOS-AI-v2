@@ -1,5 +1,8 @@
 # core/persona.py
 # 載入固定人格 prompt，組裝送給 LLM 的完整 messages
+# 對外：Persona(send_system=True).build_messages(歷史, 本輪輸入) → messages（人格 system → 歷史 → 本輪 user）。
+# send_system=False＝不送人格（tools/eval_runner --no-persona）。人格檔在 prompts/aofos_persona.txt。
+# 用的人：Agent、tools/eval_runner、tools/chat_probe。
 
 import os
 

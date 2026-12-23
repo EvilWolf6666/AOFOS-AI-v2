@@ -7,25 +7,18 @@
 這裡則要整份替換：換後端時新增一個 `verify_xxx()` 並改 LLMClient 的一行呼叫。
 
 本檔刻意不 import config：所有需要的值由呼叫端傳入，使它不綁定任何一組設定，
-可直接複製給其他後端改寫。
+可直接複製給其他後端改寫。比對規則（模型檔、alias、LoRA）與讀端點在 core/backend_state.py，
+與 tools/eval_runner、tools/chat_probe 共用。
 
 現行：verify_llamaserver()。
 """
 
 from __future__ import annotations
 
-import json
-import os
-import urllib.request
-
+from core.backend_state import get_json, lora_mismatch, root_url, same_path
 from core.logger import setup_logger
 
 logger = setup_logger("BackendProbe")
-
-
-def _root_url(base_url: str) -> str:
-    root = base_url.rstrip("/")
-    return root[: -len("/v1")] if root.endswith("/v1") else root
 
 
 # ══════════════════════════════════════════════════════════════
@@ -33,7 +26,8 @@ def _root_url(base_url: str) -> str:
 # ══════════════════════════════════════════════════════════════
 
 def verify_llamaserver(client, base_url: str, model: str, *, expected_ctx: int | None,
-                       expected_slots: int | None, expected_model_path: str | None) -> None:
+                       expected_slots: int | None, expected_model_path: str | None,
+                       expected_lora: str | None) -> None:
     """
     啟動時查驗 llama-server 實際狀態是否與 config 一致，在提問之前就給出結論。
 
@@ -45,9 +39,9 @@ def verify_llamaserver(client, base_url: str, model: str, *, expected_ctx: int |
     """
     _log_available_models(client, model)
 
+    root = root_url(base_url)
     try:
-        with urllib.request.urlopen(f"{_root_url(base_url)}/props", timeout=5) as resp:
-            props = json.loads(resp.read().decode("utf-8"))
+        props = get_json(f"{root}/props")
     except Exception as e:
         logger.warning(f"無法查詢 llama-server /props（請人工確認模型與 context）：{e}")
         return
@@ -57,7 +51,7 @@ def verify_llamaserver(client, base_url: str, model: str, *, expected_ctx: int |
     # 模型檔
     actual_path = props.get("model_path")
     if expected_model_path and actual_path:
-        if os.path.normcase(os.path.normpath(actual_path)) != os.path.normcase(os.path.normpath(expected_model_path)):
+        if not same_path(actual_path, expected_model_path):
             logger.error(
                 f"⚠ llama-server 載入的是 {actual_path}，config 指定的是 {expected_model_path}。"
                 f"此時的回應不屬於你指定的模型，不可用於任何比較。請關掉 server 重開。"
@@ -66,6 +60,17 @@ def verify_llamaserver(client, base_url: str, model: str, *, expected_ctx: int |
             logger.info(f"載入模型檔與 config 一致：{actual_path}")
     elif expected_model_path:
         logger.warning("/props 未回報 model_path，無法比對模型檔，請人工確認。")
+
+    # LoRA：v5／v6 是底模＋--lora，掛錯或沒掛時模型檔與 alias 都對、回應卻不是該版
+    try:
+        msg = lora_mismatch(get_json(f"{root}/lora-adapters"), expected_lora)
+    except Exception as e:
+        logger.warning(f"無法查詢 llama-server /lora-adapters（請人工確認 LoRA）：{e}")
+    else:
+        if msg:
+            logger.error(f"⚠ {msg}。此時的回應不屬於你指定的版本，不可用於任何比較。請關掉 server 重開。")
+        else:
+            logger.info(f"LoRA 與 config 一致：{expected_lora or '不掛'}")
 
     # context（各版本放的位置不同：頂層或 default_generation_settings 底下）
     dgs = props.get("default_generation_settings") or {}

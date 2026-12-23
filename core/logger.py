@@ -1,5 +1,11 @@
 # core/logger.py
 # 統一 Logging 系統 — 所有模組從這裡取得 logger；並提供延遲量測工具 timed()
+# 對外：
+#   setup_logger(name)    取得 logger（終端＋檔案；所有 logger 共用一個檔案 handler）
+#   timed(...)            包一段程式量耗時，寫 [TIMING] log 與 timing-*.jsonl
+#   set_turn()／current_turn()  每行 log 帶上的輪號（core/turn_log.py 設）
+#   set_console_writer()  log 印到哪個終端出口（core/console.py 登記；工具改回自己的視窗）
+#   redirect_log_dir()    工具確定執行資料夾後，把整個行程的檔案 log 改寫到那裡（tools/chat_probe）
 
 import json
 import logging

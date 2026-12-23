@@ -1,5 +1,8 @@
 # core/voice_input.py
 # 語音輸入模組 — 麥克風收音 + VAD 偵測 + Whisper 辨識
+# 對外：VoiceInput().listen() 收一句話、回傳辨識文字（沒聽到＝空字串、按 ESC＝None）；close() 釋放麥克風。
+# 由 core/producers/user_input.py 的讀取執行緒在語音模式呼叫（Agent 建立；模型載不起來就留在文字模式）。
+# 參數全在 config.VOICE_CONFIG（Whisper 模型、VAD 門檻、RMS 閘門、靜音秒數）。
 
 import threading
 
@@ -138,17 +141,24 @@ class VoiceInput:
 
         audio_np = np.concatenate(audio_buffer)
         audio_s = len(audio_np) / SAMPLE_RATE
-        # ⚠️ transcribe() 回傳的是產生器，真正的辨識發生在 join 逐段取值時——計時要包到 join
+        # ⚠️ transcribe() 回傳的是產生器，真正的辨識發生在逐段取值（list）時——計時要包到 list
         with timed("語音辨識", model=self.model_size, audio_s=round(audio_s, 2)):
             segments, _ = self.whisper.transcribe(
                 audio_np,
                 language=self.language,
                 beam_size=5,
             )
-            text = "".join(seg.text for seg in segments).strip()
+            segs = list(segments)
+            text = "".join(seg.text for seg in segs).strip()
         # 辨識文字也進 log：對話視窗會被捲走，事後要對「收到幾秒音訊 → 辨識成什麼 → 她回什麼」只能靠 log。
         # 空字串也照印（repr 顯示成 ''）：分得出「沒聽到」與「聽到但辨識不出字」。
         logger.info(f"辨識了 {audio_s:.1f} 秒的音訊（{self.model_size}）：{text!r}")
+        # 非語音閘門的樣本（待辦 P13）：只記錄、不攔截。Whisper 每段自報的「不是語音」機率與平均對數機率，
+        # 累積幻覺句與真話的樣本後再定門檻與要不要攔（〈現況-語音〉第三節第 7 點：量測要雙向）。
+        # ⚠️ 不改用 transcribe(vad_filter=True)：上面的 Silero 已判過一次，那會在 Whisper 裡再跑一次。
+        for seg in segs:
+            logger.info(f"  段 {seg.start:.1f}–{seg.end:.1f}s no_speech_prob={seg.no_speech_prob:.2f} "
+                        f"avg_logprob={seg.avg_logprob:.2f}：{seg.text.strip()!r}")
         console.emit(f"📝 辨識結果：{text}")
         return text
 
